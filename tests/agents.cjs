@@ -1112,3 +1112,153 @@ test(
     });
   },
 );
+
+test(
+  "Hermes profile owner can stage a label change, clear it, and remove only its registration",
+  { timeout: 45000 },
+  async () => {
+    await withFleet(async ({ page, click, content, fixtureRoot, write, read, noOverflow }) => {
+      const source = path.join(fixtureRoot, "east.toml");
+      const stage = source + ".staged";
+      const original = fs.readFileSync(source, "utf8");
+      const base = path.join(fixtureRoot, "owner-profile");
+      fs.mkdirSync(base);
+      write("owner-profile/config.yaml", "# confidential fixture marker");
+      write("owner-profile/profile.yaml", "display_name: Native Owner Name\n");
+      fs.appendFileSync(source, `\n\n# keep registration annotation\n[[resource]]\nid = "owner-profile"\nkind = "hermes"\npath = ${JSON.stringify(base)}\nagents = ["ghost"]\n[[hermes_root]]\nid = "review"\npath = ${JSON.stringify(base)}\n`);
+      const apps = await read("apps");
+      const labeledApps = (route) => route.fulfill({ json: [
+        ...apps, { node: "east", resource: "owner-profile", name: "Owner application", url: "http://127.0.0.1:8/" },
+      ] });
+      await page.route("**/api/apps", labeledApps);
+      const writes = [];
+      page.on("request", (r) => { if (r.method() === "POST") writes.push(r.url()); });
+      const refresh = async () => {
+        await click("Refresh");
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      };
+      const owner = () => content.getByRole("heading", { name: "owner-profile", exact: true });
+      const prepare = () => content.getByText("Prepare registration change", { exact: true });
+      await click("Hermes");
+      await refresh();
+      await page.getByRole("button", { name: "Inspect resource east / owner-profile", exact: true }).press("Enter");
+      await owner().waitFor();
+      await prepare().press("Enter");
+      assert(await content.getByText("Review these application bindings before removal: Owner application.", { exact: true }).isVisible());
+      const command = () => content.locator(".profile-services pre").textContent();
+      function activate(recipe) {
+        const before = fs.readFileSync(source, "utf8");
+        const env = { ...process.env, PATH: path.dirname(process.env.MANAGER_BIN) + ":" + process.env.PATH };
+        const shell = (line) => execFileSync("/bin/sh", ["-c", line], { env, encoding: "utf8" });
+        const selected = recipe
+          .replace("/absolute/private/node.toml.staged", stage)
+          .replace("/absolute/private/node.toml", source);
+        const lines = selected.split("\n");
+        const digest = shell(lines.slice(0, 4).join("\n")).match(/Source SHA-256: ([0-9a-f]{64})/)[1];
+        assert.match(shell(lines.slice(0, 3).concat(lines[4].replace("SOURCE_SHA256", digest)).join("\n")), /Validated staged policy/);
+        assert.equal(fs.readFileSync(source, "utf8"), before);
+        fs.renameSync(stage, source);
+        assert(fs.readFileSync(source, "utf8").startsWith(original));
+        assert.equal(fs.readFileSync(path.join(base, "config.yaml"), "utf8"), "# confidential fixture marker");
+      }
+      const op = () => content.getByRole("combobox", { name: "Registration change", exact: true });
+      const label = content.getByRole("textbox", { name: "New display name" });
+      const expectedLabel = `- Owner's "Review" Ω`;
+      await label.fill(expectedLabel);
+      let release, requested;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const asked = new Promise((resolve) => { requested = resolve; });
+      const failingApps = async (route) => {
+        requested();
+        await pending;
+        await route.fulfill({ status: 503 });
+      };
+      await page.route("**/api/apps", failingApps);
+      try {
+        await click("Refresh");
+        await asked;
+        assert(await label.isVisible());
+        assert.equal(await label.inputValue(), expectedLabel);
+        await label.focus();
+        await label.evaluate((input) => input.setSelectionRange(2, 7));
+        release();
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+        assert.equal(await label.inputValue(), expectedLabel);
+        assert(await label.evaluate((input) => document.activeElement === input && input.selectionStart === 2 && input.selectionEnd === 7));
+        assert(await content.getByText("Application bindings could not be checked.", { exact: false }).isVisible());
+      } finally {
+        release();
+        await page.unroute("**/api/apps", failingApps);
+      }
+      await refresh();
+      assert(await content.getByText("Review these application bindings before removal: Owner application.", { exact: true }).isVisible());
+      assert.equal(await label.inputValue(), expectedLabel);
+      activate(await command());
+      await refresh();
+      await content.getByText(expectedLabel, { exact: true }).waitFor();
+
+      await op().selectOption("clear");
+      activate(await command());
+      await refresh();
+      await owner().waitFor();
+      await content.getByText("Native Owner Name", { exact: true }).waitFor();
+      assert.equal((await read("hermes/east")).labels["owner-profile"], "Native Owner Name");
+      await op().selectOption("remove");
+      await page.setViewportSize({ width: 320, height: 740 });
+      await noOverflow();
+      if (process.env.MANAGER_D2_SCREENSHOT)
+        await content.locator(".profile-services").last().screenshot({ path: process.env.MANAGER_D2_SCREENSHOT });
+      activate(await command());
+      await refresh();
+      assert(await content.getByText("This resource is absent from the current inventory.", { exact: true }).isVisible());
+      const discovered = (await read("hermes/east")).roots.find((root) => root.id === "review").profiles[0];
+      assert.equal(discovered.display_name, "Native Owner Name");
+      assert.deepEqual(discovered.registered, []);
+      assert.equal(discovered.can_register, true);
+      assert((await read("fleet")).find((m) => m.id === "east").resources.some((r) => r.id === "hermes-unit"));
+      assert.equal(await prepare().count(), 0);
+      assert.deepEqual(writes, []);
+      assert.deepEqual(await read("history"), []);
+    });
+  },
+);
+
+test(
+  "Hermes registration removal uses the unfiltered owner count and drafts never travel across targets",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, content, fixtureRoot, write }) => {
+      const profile = JSON.stringify(path.join(fixtureRoot, "present"));
+      for (const machine of ["east", "west"]) {
+        write(machine + ".toml", `id = "${machine}"\n[[resource]]\nid = "same"\nkind = "hermes"\npath = ${profile}\n`);
+      }
+      const refresh = async () => {
+        await click("Refresh");
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      };
+      const inspect = async (machine) => {
+        await page.getByRole("button", { name: `Inspect resource ${machine} / same`, exact: true }).press("Enter");
+        await content.getByText("Prepare registration change", { exact: true }).press("Enter");
+      };
+      const remove = () => content.getByRole("option", { name: "Remove registration", exact: true });
+      const name = () => content.getByRole("textbox", { name: "New display name", exact: true });
+      await refresh();
+      await click("Hermes");
+      await inspect("east");
+      assert(await remove().isDisabled());
+      assert(await content.getByText("This is the machine's only registered resource.", { exact: false }).isVisible());
+      assert.doesNotMatch(await content.locator(".profile-services pre").textContent(), /--remove/);
+      await name().fill("East private draft");
+      await page.getByRole("button", { name: "Back to results", exact: true }).press("Enter");
+      await inspect("west");
+      assert.equal(await name().inputValue(), "");
+      assert(await remove().isDisabled());
+      fs.appendFileSync(path.join(fixtureRoot, "west.toml"),
+        `\n[[resource]]\nid="other-product"\nkind="home"\npath=${profile}\n`);
+      await refresh();
+      assert(await remove().isEnabled());
+      await content.getByRole("combobox", { name: "Registration change", exact: true }).selectOption("remove");
+      assert.match(await content.locator(".profile-services pre").textContent(), /stage-hermes-registration west "\$policy" same .*--remove/);
+    });
+  },
+);

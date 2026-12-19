@@ -912,6 +912,10 @@ dialog h2 {
 .profile-services > details {
   margin: 8px 0;
 }
+.profile-services pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .profile-impact {
   margin-block: 12px;
   overflow-wrap: anywhere;

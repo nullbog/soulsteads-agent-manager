@@ -165,7 +165,54 @@ async function main() {
     assert(await linked.getByText("Unit unavailable", { exact: true }).isVisible());
     assert.equal(await linked.getByRole("button", { name: "Restart", exact: true }).count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    const prepare = () => page.getByText("Prepare registration change", { exact: true });
+    const operation = () => page.getByRole("combobox", { name: "Registration change", exact: true });
+    const remoteRoot = file("remote-hermes/profiles/atlas");
+    const nativeLabel = fs.readFileSync(path.join(remoteRoot, "profile.yaml"), "utf8");
+    const unchangedLocal = fs.readFileSync(policy(local), "utf8");
+    function installOwnerEdit(recipe) {
+      const active = fs.readFileSync(policy(remote), "utf8");
+      const staged = policy(remote) + ".staged";
+      const selected = recipe
+        .replace("/absolute/private/node.toml.staged", staged)
+        .replace("/absolute/private/node.toml", policy(remote));
+      const lines = selected.split("\n");
+      const shell = (script) => execFileSync("/bin/sh", ["-c", script], {
+        env: { ...process.env, PATH: path.dirname(process.env.MANAGER_BIN) + ":" + process.env.PATH },
+        encoding: "utf8",
+      });
+      const digest = shell(lines.slice(0, 4).join("\n")).match(/Source SHA-256: ([0-9a-f]{64})/)[1];
+      assert.match(shell(lines.slice(0, 3).concat(lines[4].replace("SOURCE_SHA256", digest)).join("\n")), /Validated staged policy/);
+      assert.equal(fs.readFileSync(policy(remote), "utf8"), active);
+      fs.renameSync(staged, policy(remote));
+      assert.equal(fs.readFileSync(policy(local), "utf8"), unchangedLocal);
+      assert.equal(fs.readFileSync(path.join(remoteRoot, "profile.yaml"), "utf8"), nativeLabel);
+    }
+    const recipe = () => page.locator(".profile-services pre").textContent();
+    await prepare().press("Enter");
+    assert(await page.getByText("Run these commands in an authorized admin terminal on the selected SSH machine.", { exact: true }).isVisible());
+    await page.getByRole("textbox", { name: "New display name" }).fill("Reviewed Remote Ω");
+    installOwnerEdit(await recipe());
+    await refresh();
+    await page.locator("#content").getByText("Reviewed Remote Ω", { exact: true }).waitFor();
+    await operation().selectOption("clear");
+    installOwnerEdit(await recipe());
+    await refresh();
+    await page.locator("#content").getByText("Shared Ω Name", { exact: true }).waitFor();
+    await operation().selectOption("remove");
+    installOwnerEdit(await recipe());
+    await refresh();
+    await page.getByText("This resource is absent from the current inventory.", { exact: true }).waitFor();
+    const afterRemoval = await (await page.request.get(origin + "/api/fleet", { headers })).json();
+    const remoteAfterRemoval = afterRemoval.find((row) => row.id === remote);
+    const preservedGateway = remoteAfterRemoval.resources.find((row) => row.id === "hermes-observed-gateway");
+    assert.deepEqual(preservedGateway.agents, ["fixture-remote.user.atlas"]);
+    assert.deepEqual(preservedGateway.actions, []);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
     await page.getByRole("button", { name: "Back to results", exact: true }).press("Enter");
+    await option("Shared Ω Name (atlas) · Discovered").waitFor({ state: "attached" });
+    append(remote, draft);
+    await refresh();
     await option("Shared Ω Name (atlas) · Registered").waitFor({ state: "attached" });
 
     await machine.selectOption(local);

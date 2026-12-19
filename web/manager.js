@@ -66,6 +66,7 @@
   const loading = new Set();
   let discovery = null;
   let inspectedHermes = null;
+  let policyDraft = null;
   let setupDefaults = null;
   let routeIndex = 0;
   let nextRoute = 0;
@@ -189,6 +190,7 @@
     expand("filterToggle", false);
     inspectedAgent = null;
     inspectedMachine = null;
+    policyDraft = null;
     pageNumber = 1;
     apply();
     updateRoute(true);
@@ -204,6 +206,7 @@
     intent = null;
     inspectedAgent = null;
     inspectedMachine = null;
+    policyDraft = null;
     readAt = 0;
     fleet = [];
     apps = [];
@@ -783,6 +786,78 @@
     }
     out.append(section);
   }
+  function renderProfilePolicy(out, machine, profile) {
+    const section = el("section", null, "profile-services");
+    const title = el("h2", "Manager registration");
+    section.append(title, text(`${machine.id} / ${profile.id}`));
+    if (profile.unit || profile.listening !== null || profile.actions.includes("check")) {
+      policyDraft = null;
+      section.append(text("This resource also contains a service, check or port observation. Review its existing policy on the owner machine."));
+      out.append(section);
+      return;
+    }
+    const draft = policyDraft ??= { target: inspectedMachine, open: false, operation: "rename", name: "" };
+    const review = el("details");
+    review.open = draft.open;
+    const operation = el("select");
+    for (const [value, label] of [
+      ["rename", "Set display name"],
+      ["clear", "Clear display name"],
+      ["remove", "Remove registration"],
+    ]) operation.add(new Option(label, value));
+    const onlyResource = machine.resources.length === 1;
+    operation.querySelector('option[value="remove"]').disabled = onlyResource;
+    operation.value = draft.operation;
+    operation.dataset.policyField = "operation";
+    const name = el("input");
+    name.value = draft.name;
+    name.dataset.policyField = "name";
+    const nameField = labelField(name, "New display name");
+    const command = el("pre");
+    const status = text("");
+    status.setAttribute("role", "status");
+    const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+    const selector = `${machine.id} "$policy" ${profile.id}`;
+    function update() {
+      const rename = operation.value === "rename";
+      nameField.hidden = !rename;
+      const value = name.value.trim();
+      const valid = value && [...value].length <= 64 && !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value);
+      const option = rename ? valid && `--display-name=${quote(value)}`
+        : operation.value === "remove" ? !onlyResource && "--remove" : "--clear-display-name";
+      status.textContent = rename && !valid ? "Enter a display name of up to 64 characters." : "";
+      command.textContent = [
+        "umask 077",
+        "policy='/absolute/private/node.toml'",
+        "staged='/absolute/private/node.toml.staged'",
+        `soulsteads-agent-manager inspect-hermes-registration ${selector}`,
+        option ? `soulsteads-agent-manager stage-hermes-registration ${selector} --expected-sha256 SOURCE_SHA256 --output "$staged" ${option}` : "",
+        option ? 'diff -u -- "$policy" "$staged"' : "",
+      ].filter(Boolean).join("\n");
+    }
+    operation.onchange = () => { draft.operation = operation.value; update(); };
+    name.oninput = () => { draft.name = name.value; update(); };
+    review.ontoggle = () => { draft.open = review.open; };
+    update();
+    const bindings = apps.filter((app) => app.node === machine.id && app.resource === profile.id);
+    const summary = el("summary", "Prepare registration change");
+    summary.dataset.policyField = "summary";
+    review.append(summary,
+      text(machine.transport === "ssh"
+        ? "Run these commands in an authorized admin terminal on the selected SSH machine."
+        : "Run these commands as the policy owner on this machine."),
+      text("Use a Manager CLI that supports stage-hermes-registration. Set the actual policy and a new private staging path. Replace SOURCE_SHA256 with the exact hash printed by inspection."),
+      box("row hermes-filters", labelField(operation, "Registration change"), nameField), status, command,
+      onlyResource ? text("This is the machine's only registered resource. Register another observation first or retire the machine from Manager inventory.") : "",
+      text("The command only stages the registration. Removing it preserves Hermes data and shared service grants."),
+      text(loading.has("apps") ? "Checking current application bindings…"
+        : !available.apps ? "Application bindings could not be checked. Confirm separately before removing this registration."
+        : bindings.length ? `Review these application bindings before removal: ${bindings.map((app) => app.name).join(", ")}.`
+          : "No application bindings are registered to this exact resource."),
+      text("Review the diff, confirm the active file still has the same hash, and wait for pending actions before the owner installs the staged policy. Refresh to verify the registration."));
+    section.append(review);
+    out.append(section);
+  }
   function manualHermes(node) {
     navigate("Setup", () => { setupDefaults = { node, kind: "hermes" }; });
     focusContent();
@@ -1009,9 +1084,11 @@
       if (target && matches[0] && isHermesProfile(matches[0])) {
         fetchInspectedHermes(m);
         renderProfileServices(out, m, matches[0]);
-      }
+        renderProfilePolicy(out, m, matches[0]);
+      } else if (!loading.has("fleet")) policyDraft = null;
       if (target)
         out.append(btn("View all machine resources", () => {
+          policyDraft = null;
           inspectedMachine.target = "";
           pageNumber = 1;
           saveRoute();
@@ -1020,6 +1097,8 @@
         }));
     } else {
       out.append(box("warning", text("Inventory unavailable. Resource and service states unknown.")));
+      if (policyDraft)
+        out.append(text("The registration draft is kept for this target. Refresh to check its current policy before continuing."));
     }
     const bindings = apps.filter((app) => app.node === id && (!target || app.resource === target)
       && !absentBindings.has(bindingKey(app)));
@@ -1167,6 +1246,16 @@
       kind = $("product").value,
       q = $("query").value.toLowerCase().trim();
     const out = $("content");
+    if (policyDraft?.target !== (machineInspection || null)) policyDraft = null;
+    const active = document.activeElement;
+    const focusedPolicyField = active?.dataset.policyField;
+    const oldDraft = policyDraft;
+    const selection = focusedPolicyField === "name" ?
+      [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    if (oldDraft) {
+      const open = out.querySelector("details:has([data-policy-field])");
+      if (open) oldDraft.open = open.open;
+    }
     if (tab !== "Activity" || !available.history) {
       delete out.dataset.view;
       out.replaceChildren();
@@ -1214,6 +1303,13 @@
     }
     if (machineInspection) {
       renderMachine(out, grid, machineInspection);
+      if (oldDraft && oldDraft === policyDraft && focusedPolicyField) {
+        const next = out.querySelector(`[data-policy-field="${focusedPolicyField}"]`);
+        if (next) {
+          next.focus({ preventScroll: true });
+          if (selection) next.setSelectionRange(...selection);
+        }
+      }
       return;
     }
     const source = { Applications: "apps", Activity: "history" }[tab] || "fleet";

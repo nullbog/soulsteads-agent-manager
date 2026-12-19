@@ -1,6 +1,7 @@
 mod hermes;
 mod journal;
 mod node;
+mod policy_edit;
 mod recovery;
 mod transport;
 mod web;
@@ -47,6 +48,24 @@ enum Command {
     Node { config: PathBuf },
     /// Validate an existing machine policy without starting or controlling a service.
     CheckPolicy { node: String, config: PathBuf },
+    /// Read the exact owner policy hash and check eligibility for offline editing.
+    InspectHermesRegistration {
+        node: String,
+        policy: PathBuf,
+        resource: String,
+    },
+    /// Prepare a separate, private policy file for owner review.
+    StageHermesRegistration {
+        node: String,
+        policy: PathBuf,
+        resource: String,
+        #[arg(long)]
+        expected_sha256: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[command(flatten)]
+        edit: policy_edit::Edit,
+    },
     /// Check the console configuration and local policies offline, without contacting SSH nodes.
     #[command(alias = "check-fleet")]
     CheckInventory {
@@ -89,6 +108,19 @@ async fn main() -> Result<()> {
                 ids.len()
             );
         }
+        Command::InspectHermesRegistration {
+            node,
+            policy,
+            resource,
+        } => policy_edit::inspect(&node, &policy, &resource)?,
+        Command::StageHermesRegistration {
+            node,
+            policy,
+            resource,
+            expected_sha256,
+            output,
+            edit,
+        } => policy_edit::stage(&node, &policy, &resource, &expected_sha256, &output, edit)?,
         Command::Serve { root, port } => web::serve(root, port).await?,
         Command::Node { config } => {
             let mut bytes = Vec::new();
