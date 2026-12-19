@@ -3,6 +3,7 @@
 ![Agent Manager — See where your agents run.](assets/masthead.svg)
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-manager/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-manager/actions/workflows/ci.yml)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-informational?logo=rust)](Cargo.toml)
 
 **Manage Hermes, OpenClaw and Soulsteads agents across machines from one private web console.** See which agents share a gateway before restarting it. Each machine decides what you can see and control, and your agents keep running without Manager.
@@ -10,13 +11,13 @@
 <a id="start-the-web-console"></a>
 ## Quickstart
 
-From a Linux checkout with stable Rust and a C compiler, build the app and its embedded web UI:
+On macOS or Linux, run this from a trusted checkout:
 
 ```sh
-cargo build --release --locked
+bash install.sh
 ```
 
-[Start the local console](docs/operations.md#start-the-web-console) with a private sign-in key and your first machine.
+The [installer](docs/service.md#first-install) builds the app and starts a private user service. [Sign in](docs/service.md#first-sign-in) and [add your first Hermes profile](docs/service.md#add-your-first-profile). For manual setup, see the [guide index](docs/guide.md).
 
 ## Guides
 

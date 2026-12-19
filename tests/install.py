@@ -1,0 +1,285 @@
+"""Exercise both installer branches with an isolated HOME and a real Manager.
+
+Never load jobs into the caller's session; use shims for the service managers.
+"""
+import json
+import os
+from pathlib import Path
+
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+NAME = 'soulsteads-agent-manager'
+BINARY = Path(os.environ.get('MANAGER_BIN', ROOT / 'target/debug' / NAME)).resolve(strict=True)
+
+# Run the exact rendered command, not a parallel reconstruction of it.
+SUPERVISOR = r'''
+import os, pathlib, plistlib, shlex, subprocess, sys
+home = pathlib.Path.home()
+args = sys.argv[1:]
+job = home / 'pid'
+if args[0] == '--user':
+    with (home / 'systemctl-calls').open('a') as log:
+        print(' '.join(args), file=log)
+    args = args[1:]
+    unit = home / '.config/systemd/user/soulsteads-agent-manager.service'
+    if args[0] == 'show':
+        if 'LoadState' in args:
+            print('not-found')
+        elif args == ['show', '-p', 'UnitPath', '--value']:
+            print(unit.parent, '/usr/lib/systemd/user')
+        elif 'FragmentPath' in args:
+            print(unit)
+        elif args == ['show', '--all', '-p', 'DropInPaths', unit.name]:
+            print('DropInPaths=')
+        elif 'MainPID' in args:
+            print(job.read_text())
+        else:
+            sys.exit(1)
+        sys.exit()
+    if args[0] in ('daemon-reload', 'is-enabled'):
+        sys.exit()
+    assert args[:2] == ['enable', '--now']
+    cmd = shlex.split(next(x[10:] for x in unit.read_text().splitlines() if x.startswith('ExecStart=')))
+else:
+    if args[0] == 'print':
+        if args[1].count('/') == 1:
+            sys.exit()
+        if not job.exists():
+            sys.exit(1)
+        print('pid = ' + job.read_text())
+        sys.exit()
+    assert args[0] == 'bootstrap'
+    data = plistlib.loads(pathlib.Path(args[2]).read_bytes())
+    assert data['RunAtLoad'] and data['Label'] == 'com.soulsteads.agent-manager'
+    cmd = data['ProgramArguments']
+with open(os.devnull, 'wb') as null:
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=null, stderr=null, start_new_session=True)
+job.write_text(str(child.pid))
+'''
+
+
+def test_install(platform):
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        state = home / '.soulsteads-agent-manager'
+        env = dict(os.environ, HOME=str(home), PATH=f'{home}:/usr/bin:/bin:/usr/sbin:/sbin')
+        env.pop('XDG_CONFIG_HOME', None)
+        for command in ('uname', 'launchctl', 'systemctl'):
+            file = home / command
+            file.write_text(f'#!/bin/sh\necho {platform}\n' if command == 'uname'
+                            else f'#!{sys.executable}\n' + SUPERVISOR)
+            file.chmod(0o700)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        url = f'http://127.0.0.1:{port}'
+
+        def invoke(*args):
+            return subprocess.run(['/bin/bash', ROOT / 'install.sh', *args], env=env, cwd=home,
+                                  capture_output=True, text=True, timeout=30)
+
+        assert invoke('--help').returncode == 0, 'installer help unavailable'
+        assert invoke('--port', '0').returncode != 0 and not state.exists()
+        args = ['--binary', BINARY, '--port', str(port)]
+        with socket.socket() as busy:
+            busy.bind(('127.0.0.1', port))
+            busy.listen()
+            assert invoke(*args).returncode != 0 and not state.exists()
+        state.symlink_to(home)
+        assert invoke(*args).returncode != 0 and not (home / 'key').exists()
+        state.unlink()
+        try:
+            result = invoke(*args)
+            assert result.returncode == 0, result.stderr
+            if platform == 'Linux':
+                unit = f'{NAME}.service'
+                calls = (home / 'systemctl-calls').read_text().splitlines()
+                reload = calls.index('--user daemon-reload')
+                assert calls[reload:reload + 4] == [
+                    '--user daemon-reload', f'--user show -p FragmentPath --value {unit}',
+                    f'--user show --all -p DropInPaths {unit}', f'--user enable --now {unit}',
+                ], calls
+            assert url in result.stdout
+            key = (state / 'key').read_text().strip()
+            assert len(key) == 64 and key not in result.stdout + result.stderr
+            assert state.stat().st_mode & 0o777 == 0o700
+            assert (state / 'key').stat().st_mode & 0o777 == 0o600
+            request = urllib.request.Request(url + '/api/fleet', headers={'Authorization': 'Bearer ' + key})
+            client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with client.open(request, timeout=4) as response:
+                fleet = json.load(response)
+            assert len(fleet) == 1 and fleet[0]['online']
+            probe, = fleet[0]['resources']
+            assert probe['kind'] == 'manager' and probe['listening'] and probe['actions'] == []
+            before = {p: p.read_bytes() for p in [state / 'key', state / 'fleet.toml', state / 'node.toml', home / 'pid']}
+            assert invoke(*args).returncode != 0
+            assert all(p.read_bytes() == data for p, data in before.items())
+        finally:
+            if (home / 'pid').exists():
+                os.kill(int((home / 'pid').read_text()), signal.SIGTERM)
+        print(f'PASS: {platform} service definition, live console, private state and repeat refusal')
+
+
+def linux_preflight(home):
+    env = dict(os.environ, HOME=str(home), TMPDIR=str(home),
+               PATH=f'{home}:/usr/bin:/bin:/usr/sbin:/sbin', FRAGMENT_PATH_STATUS='0')
+    env.pop('CDPATH', None)
+    for command, script in {
+        'uname': 'printf "Linux\\n"',
+        'systemctl': '''case "$*" in
+            '--user show -p LoadState --value soulsteads-agent-manager.service')
+                printf 'not-found\\n' ;;
+            '--user show -p UnitPath --value')
+                printf '%s' "${UNIT_PATH_REPLY?}" ;;
+            '--user show -p FragmentPath --value soulsteads-agent-manager.service')
+                printf '%s/.config/systemd/user/soulsteads-agent-manager.service\\n' "$HOME"
+                exit "$FRAGMENT_PATH_STATUS" ;;
+            '--user show --all -p DropInPaths soulsteads-agent-manager.service')
+                printf '%s' "$DROP_IN_REPLY"
+                exit "${DROP_IN_STATUS:-0}" ;;
+            *)
+                printf '%s\\n' "$*" >> "$HOME/systemctl-write"
+                [ "$*" = '--user daemon-reload' ] ;;
+        esac''',
+        'cargo': 'printf "%s\\n" "$PWD" > "$HOME/cargo-cwd"; exit 42',
+    }.items():
+        file = home / command
+        file.write_text('#!/bin/sh\n' + script + '\n')
+        file.chmod(0o700)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = str(sock.getsockname()[1])
+    return env, port
+
+
+def test_linux_unit_path():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        env, port = linux_preflight(home)
+        config = home / 'shell-config'
+        unit_dir = f'{config}/systemd/user'
+        default_dir = f'{home}/.config/systemd/user'
+        env['XDG_CONFIG_HOME'] = str(config)
+        before = set(home.rglob('*'))
+        for result_text, binary_args in (
+            (f'{default_dir} /usr/lib/systemd/user\n', ['--binary', BINARY]),
+            (f'{unit_dir}-extra /shadow{unit_dir}\n', []),
+            ('', []),
+            (None, []),  # Query failure, not an empty successful reply.
+            (f'{unit_dir}\n{default_dir}\n', []),
+            (f'{unit_dir}\n\n', []),
+            (f'"/another directory" {unit_dir}\n', []),
+        ):
+            if result_text is None:
+                env.pop('UNIT_PATH_REPLY', None)
+            else:
+                env['UNIT_PATH_REPLY'] = result_text
+            result = subprocess.run(['/bin/bash', ROOT / 'install.sh', '--port', port, *binary_args],
+                                    env=env, cwd=home, capture_output=True, text=True, timeout=30)
+            changes = set(home.rglob('*')) ^ before
+            assert not changes, (result_text, sorted(str(p.relative_to(home)) for p in changes), result.stderr)
+            assert result.returncode != 0 and 'UnitPath' in result.stderr, (result_text, result.stderr)
+
+        # The exact configured token is valid alone and when surrounded by other paths.
+        for result_text in (f'{unit_dir}\n', f'{unit_dir}-extra {unit_dir} {default_dir}\n'):
+            env['UNIT_PATH_REPLY'] = result_text
+            result = subprocess.run(['/bin/bash', ROOT / 'install.sh', '--port', port],
+                                    env=env, cwd=home, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 42, result.stderr
+            assert (home / 'cargo-cwd').read_text().strip() == str(ROOT)
+            (home / 'cargo-cwd').unlink()
+            assert set(home.rglob('*')) == before
+        print('PASS: Linux UnitPath admits exact configured directories and refuses before writes')
+
+        # Even after admission, the loaded definition must come from the installed path.
+        result = subprocess.run(['/bin/bash', ROOT / 'install.sh', '--port', port, '--binary', BINARY],
+                                env=env, cwd=home, capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0 and 'Unit path mismatch; not starting.' in result.stderr, result.stderr
+        assert (Path(unit_dir) / f'{NAME}.service').is_file()
+        assert (home / 'systemctl-write').read_text().splitlines() == ['--user daemon-reload']
+        print('PASS: Linux FragmentPath mismatch still blocks activation')
+
+
+def test_linux_failed_fragment_path_blocks_activation():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        env, port = linux_preflight(home)
+        env.pop('XDG_CONFIG_HOME', None)
+        env.update(UNIT_PATH_REPLY=f'{home}/.config/systemd/user\n', FRAGMENT_PATH_STATUS='1',
+                   DROP_IN_REPLY='DropInPaths=\n', DROP_IN_STATUS='0')
+        result = subprocess.run(['/bin/bash', ROOT / 'install.sh', '--port', port, '--binary', BINARY],
+                                env=env, cwd=home, capture_output=True, text=True, timeout=30)
+        calls = (home / 'systemctl-write').read_text().splitlines()
+        assert calls == ['--user daemon-reload'], (calls, result.stderr)
+        assert result.returncode != 0 and 'Could not read FragmentPath' in result.stderr, result.stderr
+        print('PASS: Linux refuses activation when FragmentPath matches but its query fails')
+
+
+def test_linux_drop_ins_block_activation():
+    for case in ('leftover drop-in', 'unavailable', 'omitted property', 'blank reply', 'failed with empty property'):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            env, port = linux_preflight(home)
+            env.pop('XDG_CONFIG_HOME', None)
+            unit_dir = home / '.config/systemd/user'
+            unit = unit_dir / f'{NAME}.service'
+            env['UNIT_PATH_REPLY'] = f'{unit_dir}\n'
+            override = unit_dir / f'{unit.name}.d/override.conf'
+            contents = b'[Service]\nEnvironment=MANAGER_TEST_OVERRIDE=1\n'
+            if case == 'leftover drop-in':
+                override.parent.mkdir(parents=True)
+                override.write_bytes(contents)
+            env['DROP_IN_REPLY'], env['DROP_IN_STATUS'] = {
+                'leftover drop-in': (f'DropInPaths={override}\n', '0'),
+                'unavailable': ('', '1'),
+                'omitted property': (f'FragmentPath={unit}\n', '0'),
+                'blank reply': ('', '0'),
+                'failed with empty property': ('DropInPaths=\n', '1'),
+            }[case]
+            assert not unit.exists()
+            result = subprocess.run(['/bin/bash', ROOT / 'install.sh', '--port', port, '--binary', BINARY],
+                                    env=env, cwd=home, capture_output=True, text=True, timeout=30)
+            calls = (home / 'systemctl-write').read_text().splitlines()
+            assert calls == ['--user daemon-reload'], (case, calls, result.stderr)
+            assert result.returncode != 0 and 'DropInPaths' in result.stderr, (case, result.stderr)
+            assert unit.is_file() and (home / f'.{NAME}/key').is_file()
+            if case == 'leftover drop-in':
+                assert override.read_bytes() == contents
+            print(f'PASS: Linux refuses activation with {case}')
+
+
+def test_relative_checkout_ignores_cdpath():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        env, port = linux_preflight(home)
+        env.pop('XDG_CONFIG_HOME', None)
+        env['UNIT_PATH_REPLY'] = f'{home}/.config/systemd/user\n'
+        checkout = home / 'current' / NAME
+        shadow = home / 'shadow' / NAME
+        for directory in (checkout, shadow):
+            directory.mkdir(parents=True)
+            for file in ('install.sh', 'Cargo.lock'):
+                (directory / file).write_bytes((ROOT / file).read_bytes())
+        env['CDPATH'] = str(shadow.parent)
+        before = set(home.rglob('*'))
+        result = subprocess.run(['/bin/bash', f'{NAME}/install.sh', '--port', port],
+                                env=env, cwd=checkout.parent, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 42, (result.returncode, result.stdout, result.stderr)
+        assert (home / 'cargo-cwd').read_text().strip() == str(checkout)
+        assert set(home.rglob('*')) == before | {home / 'cargo-cwd'}
+        print('PASS: relative checkout reaches Cargo in the intended source with CDPATH set')
+
+
+if __name__ == '__main__':
+    test_linux_unit_path()
+    test_linux_failed_fragment_path_blocks_activation()
+    test_linux_drop_ins_block_activation()
+    test_relative_checkout_ignores_cdpath()
+    for os_name in ('Linux', 'Darwin'):
+        test_install(os_name)

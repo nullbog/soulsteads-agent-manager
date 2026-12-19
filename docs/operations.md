@@ -1,6 +1,6 @@
 # Agent Manager operator guide
 
-[Overview](../README.md) · [Start the console](#start-the-web-console) · [Remote machines](#additional-machines) · [Node policy](#node-helper) · [Development](#development-checks)
+[Overview](../README.md) · [Install as a service](service.md) · [Start the console](#start-the-web-console) · [Remote machines](#additional-machines) · [Node policy](#node-helper) · [Recovery](recovery.md) · [Development](#development-checks)
 
 Optional fleet management for independent agent machines. Stopping Manager does not stop agents, own their sessions, change routing or replace their native tools.
 
@@ -8,9 +8,11 @@ Use **Setup** for guided registration, new Homes, Hermes import, backup, recover
 
 ## Start the web console
 
-Build with stable Rust (1.89 or later), a C compiler and `cargo build --release --locked`. The UI is embedded in the binary. Use Linux with OpenSSH for remote hosts; only unit management needs systemd.
+To run Manager as a user service, use the [installer](service.md) instead of the manual setup below.
 
-Manager is single-operator software. Set `manager` to the absolute path of the binary you built. Create a new private directory outside your checkouts; do not reuse an existing state directory.
+From a trusted checkout on Linux or macOS, build with stable Rust (1.89 or later), a C compiler and `cargo build --release --locked`. The UI is embedded in the binary. The manual setup uses OpenSSL to generate the sign-in key. Use OpenSSH for remote hosts. Service observations and controls require Linux nodes with systemd user services. On macOS nodes, use path, CLI and TCP observations and omit `unit` and `control`.
+
+Manager is single-operator software. Starting in the checkout, set `manager` to the absolute path of the binary you built before changing directories. Create a new private directory outside your checkouts; do not reuse an existing state directory. Stop if any step fails.
 
 ```sh
 manager="$PWD/target/release/soulsteads-agent-manager"
@@ -18,7 +20,7 @@ umask 077
 cd "$HOME" && mkdir -m 700 manager-state && openssl rand -hex 32 > manager-state/key
 ```
 
-Put the [node policy](#node-helper) in `manager-state/node.toml`, adjusting paths to your installation. Its `id` must match the machine ID (`east` here), not the group. In `manager-state/fleet.toml`, replace the absolute path and omit the `[[app]]` block unless you operate that chat app:
+Put the [node policy](#node-helper) in `manager-state/node.toml`, adjusting paths to your installation. Its `id` must match the machine ID (`east` for this manual setup, `local` for the installer), not the group. In `manager-state/fleet.toml`, replace the absolute path and omit the `[[app]]` block unless you operate that chat app:
 
 ```toml
 [[machine]]
@@ -48,13 +50,13 @@ Do not expose the listener directly; for a remote browser use a private SSH tunn
 
 ### Additional machines
 
-Install the same binary on the remote machine. Give a dedicated SSH key access only to the helper under the account that owns the services. Example prefix for its `authorized_keys` entry (follow with that key's public part):
+Install the same Manager version on the remote machine, built for that host. Give a dedicated SSH key access only to the helper under the account that owns the services. Example prefix for its `authorized_keys` entry (follow with that key's public part):
 
 ```text
 restrict,command="/opt/bin/soulsteads-agent-manager node /srv/manager/node.toml"
 ```
 
-In `manager-state/ssh_config` configure the exact alias, a dedicated identity and a previously verified host key file. Use absolute paths. The client requests the fixed command `soulsteads-manager-node`; the forced command above supplies its implementation. No credentials or executable paths are accepted from the browser.
+Keep `ssh_config` and `fleet.toml` together in the active state directory: `$HOME/.soulsteads-agent-manager` for the service or `$HOME/manager-state` for the manual setup. In `ssh_config`, configure the exact alias, a dedicated identity and a previously verified host key file. Use absolute paths. The client requests the fixed command `soulsteads-manager-node`; the forced command above supplies its implementation. No credentials or executable paths are accepted from the browser.
 
 ```sshconfig
 Host west
@@ -64,7 +66,18 @@ Host west
   UserKnownHostsFile /absolute/path/to/verified-known-hosts
 ```
 
-Append `[[machine]]` with `id = "west"` and `ssh = "west"` to `fleet.toml`. Set `id = "west"` in that node’s policy. Up to 64 machines report independently in parallel. Unavailable can mean an SSH, policy, version or timeout error. Check the forced command using the inventory request below over `ssh -F manager-state/ssh_config -T -oBatchMode=yes -oStrictHostKeyChecking=yes west soulsteads-manager-node` (substitute `west` in the request). Leave clients disconnected when retiring a machine; remove its SSH grant as well as its inventory entry.
+Append `[[machine]]` with `id = "west"` and `ssh = "west"` to `fleet.toml`. Set `id = "west"` in that node’s policy. Up to 64 machines report independently in parallel. Unavailable can mean an SSH, policy, version or timeout error. Check the forced command with this inventory request. For the manual setup, use the commented `state` assignment instead.
+
+```sh
+state="$HOME/.soulsteads-agent-manager"
+# state="$HOME/manager-state"
+printf '%s' '{"op":"inventory","node":"west"}' |
+  ssh -F "$state/ssh_config" -T -oBatchMode=yes -oForwardAgent=no -oForwardX11=no \
+    -oClearAllForwardings=yes -oStrictHostKeyChecking=yes -oUpdateHostKeys=no \
+    -oConnectTimeout=5 -oControlPath=none -oIdentitiesOnly=yes -- west soulsteads-manager-node
+```
+
+To load the new fleet, wait for pending work to finish before [restarting the service](service.md#manage-the-service) or restarting the manual console. Leave clients disconnected when retiring a machine; remove its SSH grant as well as its inventory entry.
 
 ### Connect native applications
 
@@ -74,7 +87,7 @@ For [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging/b
 
 ## Node helper
 
-Build with `cargo build --release --locked` on Linux. The helper reads one JSON request from stdin and returns one JSON response. It has no listener. Use a trusted operator account and a private, operator-owned policy, outside agent-writable workspaces. Never give agents write access to the policy, executable, CLI installations or service definitions.
+Build with `cargo build --release --locked` on Linux or macOS. The helper reads one JSON request from stdin and returns one JSON response. It has no listener. Use a trusted operator account and a private, operator-owned policy, outside agent-writable workspaces. Never give agents write access to the policy, executable, CLI installations or service definitions.
 
 ```toml
 id = "east"
@@ -89,8 +102,10 @@ agents = ["atlas"]
 [[resource]]
 id = "chat"
 kind = "messaging"
-unit = "atlas-chat.service"
+port = 3420
 agents = ["atlas"]
+# Linux only: optionally add a verified systemd user service.
+# unit = "atlas-chat.service"
 # control = true  # only for a service you intend to control
 ```
 
@@ -98,10 +113,12 @@ agents = ["atlas"]
 printf '%s' '{"op":"inventory","node":"east"}' | "$manager" node manager-state/node.toml
 ```
 
+The installer’s `kind = "manager"` resource is a port-only probe. It accepts no profile path, unit, CLI, action grant or agent links. For other kinds, use the options below.
+
 Declare one to 128 resources. Use unique short IDs (letters, numbers, dots, underscores, dashes; begin with a letter or number). `agents` are optional logical group IDs, not permissions. Set one or more of:
 
 - `path`: absolute Home, Hermes profile or OpenClaw state directory (checks presence of `soulsteads.json`, `config.yaml` or `openclaw.json` respectively); for other kinds, a file or, for Skillstore, a registry directory. Presence is not validation.
-- `unit`: exact canonical systemd user service name, not a glob or alias. The name must end in `.service`; before that suffix, use 1–199 ASCII characters, starting with a letter or digit and containing only letters, digits, `.`, `_`, `@` or `-`. Backslash escapes are not accepted. Use one entry per service, including shared gateways. Only set `control = true` to delegate start, stop and restart. A service interruption can kill child processes, disconnect every linked agent or interrupt work. Confirm active sessions locally first. The helper verifies systemd state and a new invocation on start/restart, not application readiness. Only grant control for persistent daemon services expected to reach `active/running`. This is an operator prerequisite: the helper does not check unit type or transience. A misconfigured grant could start a oneshot or interrupt a transient service even if verification later fails.
+- `unit` (Linux only): exact canonical systemd user service name, not a glob or alias. The name must end in `.service`; before that suffix, use 1–199 ASCII characters, starting with a letter or digit and containing only letters, digits, `.`, `_`, `@` or `-`. Backslash escapes are not accepted. Use one entry per service, including shared gateways. Only set `control = true` to delegate start, stop and restart. A service interruption can kill child processes, disconnect every linked agent or interrupt work. Confirm active sessions locally first. The helper verifies systemd state and a new invocation on start/restart, not application readiness. Only grant control for persistent daemon services expected to reach `active/running`. This is an operator prerequisite: the helper does not check unit type or transience. A misconfigured grant could start a oneshot or interrupt a transient service even if verification later fails.
 - `port`: optional TCP connection probe on the node’s IPv4 loopback. This does not verify protocol, identity or application health.
 
 `cli` is an optional absolute trusted executable path granting an on-demand, output-free native check for an existing `path`. Use `home` (Soulsteads `verify --no-credential-check`), `hermes` (`config check` with HERMES_HOME), `openclaw` (`config validate` with explicit state and config), `messaging` (`--check-config --config`) or `router` (`--check-config`). Checks run from `/` with HOME and a minimal PATH; configure absolute references. Only use trusted configurations: native commands may initialize local state or load plugins. Passing means CLI exit zero; warnings may remain. `skillstore`, `workboard` and `gateway` use service, file and port observations only. No agent files, credentials or command output are returned.
@@ -110,12 +127,17 @@ A request with `op` set to `act` needs `node`, resource `id`, an advertised `act
 
 ## Development checks
 
+From the checkout, run the native checks on Linux or macOS (as a normal user for the installer test):
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 python3 tests/fleet.py
+python3 tests/install.py
 ```
+
+`tests/install.py` uses an isolated home and substitutes for the OS service managers. It runs the real Manager binary on loopback from both generated service definitions, checks authenticated fleet access and repeat-install refusal, and does not load jobs into your session. By default it uses the debug build above; `MANAGER_BIN` can point to an absolute path for another compatible build. The [CI workflow](https://github.com/soulsteads/soulsteads-agent-manager/actions/workflows/ci.yml) runs the native checks on Linux and macOS.
 
 With Playwright available to Node and Chromium installed, set `CHROMIUM`, `MANAGER_BIN`, `MESSAGING_BIN` and `ACP_BIN` to absolute executable paths, then `node tests/browser.cjs`. Use Messaging's `soulsteads-messaging` and `acp-fixture` binaries from the same checkout (`cargo build --locked --no-default-features --bin soulsteads-messaging --bin acp-fixture`). This exercises the real browser chat and WebSocket against a disposable test backend, not a live agent. Run from a private scratch working directory on Linux for browser temporary files.

@@ -36,6 +36,7 @@ struct Resource {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    Manager,
     Home,
     Hermes,
     OpenClaw,
@@ -342,6 +343,16 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
                 && r.agents.iter().all(|s| valid(s)),
             "invalid resource"
         );
+        if r.kind == Kind::Manager {
+            ensure!(
+                r.port.is_some()
+                    && r.unit.is_none()
+                    && r.path.is_none()
+                    && r.cli.is_none()
+                    && r.agents.is_empty(),
+                "manager only supports a port probe"
+            );
+        }
         if let Some(u) = &r.unit {
             ensure!(
                 units.insert(u)

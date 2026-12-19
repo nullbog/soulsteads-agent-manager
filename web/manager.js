@@ -2,6 +2,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const names = {
+    manager: "Agent Manager",
     home: "Agent Home",
     messaging: "Messaging",
     router: "Model Router",

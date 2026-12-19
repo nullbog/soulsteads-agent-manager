@@ -3,6 +3,9 @@ name = "soulsteads-agent-manager"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["Scott Glover"]
+description = "Manage agent profiles and services across machines from one private console"
+repository = "https://github.com/soulsteads/soulsteads-agent-manager"
 publish = false
 
 [dependencies]

@@ -30,6 +30,16 @@ fn node(config: &str, request: Value) -> Option<Value> {
         .then(|| serde_json::from_slice(&result.stdout).unwrap())
 }
 #[test]
+fn manager_is_an_observation_only_port_probe() {
+    let policy = "id='local'\n[[resource]]\nid='console'\nkind='manager'\nport=7810\n";
+    let request = json!({"op":"inventory","node":"local"});
+    let reply = node(policy, request.clone()).expect("starter policy");
+    assert_eq!(reply["resources"][0]["actions"], json!([]));
+    for extra in ["unit='other.service'", "path='/other'", "agents=['other']"] {
+        assert!(node(&format!("{policy}{extra}"), request.clone()).is_none());
+    }
+}
+#[test]
 fn inventory_of_registered_resources_only() {
     let config = r#"id="east"
 [[resource]]
