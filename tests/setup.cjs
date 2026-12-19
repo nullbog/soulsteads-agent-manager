@@ -279,6 +279,7 @@ test("OpenClaw migration renders local inspect, apply and offline verification c
   ]);
   for (const [file, bytes] of sources) write(file, bytes);
   const unexpected = [];
+  await page.waitForLoadState("networkidle");
   page.on("request", (request) => unexpected.push(request.url()));
   const workspaceField = field("OpenClaw workspace directory");
   await field("Home name").fill("fixture-atlas");

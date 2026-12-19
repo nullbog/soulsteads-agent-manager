@@ -3,78 +3,49 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>Agent Manager · Soulsteads</title>
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/mark.svg" />
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/setup.js"></script>
     <script defer src="/manager.js"></script>
   </head>
   <body>
-    <section id="login">
+    <main id="login">
       <form id="signin">
-        <div class="mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="32" height="32">
-            <g
-              fill="none"
-              stroke="#87e3c6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="1.8"
-            >
-              <path d="M16 11v6M7 21v-4h18v4" />
-              <rect x="11" y="5" width="10" height="6" rx="1.5" stroke="#fff" />
-              <rect x="3" y="21" width="8" height="6" rx="1.5" />
-              <rect x="21" y="21" width="8" height="6" rx="1.5" />
-            </g>
-          </svg>
+        <div class="identity">
+          <img class="mark" src="/mark.svg" width="48" height="48" alt="" />
+          <div>
+            <p class="kicker">Soulsteads</p>
+            <h1>Agent Manager</h1>
+          </div>
         </div>
-        <p class="kicker">Soulsteads</p>
-        <h1>Agent Manager</h1>
-        <p>Sign in to view your private agent inventory.</p>
-        <label for="key">Access key</label
-        ><input autocomplete="off" type="password" id="key" required /><button
-          class="primary"
-        >
-          Sign in
-        </button>
-        <p id="problem" role="alert"></p>
+        <p class="signin-intro">Sign in to view your private Agent inventory.</p>
+        <label for="key">Access key</label>
+        <input autocomplete="off" type="password" id="key" aria-describedby="problem" required />
+        <p id="problem" role="status"></p>
+        <button class="primary">Sign in</button>
       </form>
-    </section>
+    </main>
     <div id="shell" hidden>
+      <a class="skip-link" id="skip" href="#content">Skip to results</a>
       <aside>
         <div class="brand">
-          <span class="mark" aria-hidden="true"
-            ><svg viewBox="0 0 32 32" width="32" height="32">
-              <g
-                fill="none"
-                stroke="#87e3c6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="1.8"
-              >
-                <path d="M16 11v6M7 21v-4h18v4" />
-                <rect
-                  x="11"
-                  y="5"
-                  width="10"
-                  height="6"
-                  rx="1.5"
-                  stroke="#fff"
-                />
-                <rect x="3" y="21" width="8" height="6" rx="1.5" />
-                <rect x="21" y="21" width="8" height="6" rx="1.5" />
-              </g></svg
-          ></span>
-          <div>Soulsteads<small>Agent Manager</small></div>
+          <img class="mark" src="/mark.svg" width="36" height="36" alt="" />
+          <div><small class="kicker">Soulsteads</small><strong>Agent Manager</strong></div>
         </div>
-        <nav aria-label="Agent inventory"></nav>
-        <button id="logout">Sign out</button>
+        <button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Menu</button>
+        <div id="navigation">
+          <nav aria-label="Agent inventory"></nav>
+          <button id="logout" type="button">Sign out</button>
+        </div>
       </aside>
-      <main>
-        <a class="skip-link" id="skip" href="#content">Skip to results</a>
-        <header>
+      <main id="main">
+        <header class="page-header">
           <div>
             <div class="kicker">
-              Agent inventory / <span id="scope">All machines</span>
+              Agent inventory <span class="scope-separator" aria-hidden="true">/</span>
+              <span id="scope">All machines</span>
             </div>
             <h1 id="title" tabindex="-1"></h1>
           </div>
@@ -83,23 +54,36 @@
           </div>
         </header>
         <p id="notice" role="status"></p>
+        <section id="overviewSummary" aria-label="Inventory coverage and findings" hidden>
+          <div id="overviewMetrics"></div>
+          <details class="coverage-note">
+            <summary>How counts are scoped</summary>
+            <p>Machine coverage follows the group and machine filters. Resource counts also follow search and product. An unavailable machine has unknown resources.</p>
+          </details>
+        </section>
         <div id="filters">
-          <input
-            type="search"
-            id="query"
-            aria-label="Search inventory"
-            placeholder="Search agents, services, groups…"
-          /><select aria-label="Group" id="group"></select>
-          <select aria-label="Machine" id="machine"></select
-          ><select aria-label="Product" id="product"></select>
-          <select aria-label="Inventory findings" id="finding" hidden></select>
-          <select aria-label="Service state" id="serviceState" hidden></select>
-          <select aria-label="Outcome" id="outcome" hidden></select>
-          <button type="button" id="resetFilters">Clear filters</button>
+          <div class="filter-bar">
+            <input
+              type="search"
+              id="query"
+              aria-label="Search inventory"
+              placeholder="Search inventory"
+            />
+            <button type="button" id="filterToggle" aria-controls="filterOptions" aria-expanded="false">Filters</button>
+          </div>
+          <div id="filterOptions">
+            <label class="filter-field"><span>Group</span><select id="group" aria-label="Group"></select></label>
+            <label class="filter-field"><span>Machine</span><select id="machine" aria-label="Machine"></select></label>
+            <label class="filter-field"><span>Product</span><select id="product" aria-label="Product"></select></label>
+            <label class="filter-field"><span>Inventory findings</span><select id="finding" aria-label="Inventory findings" hidden></select></label>
+            <label class="filter-field"><span>Service state</span><select id="serviceState" aria-label="Service state" hidden></select></label>
+            <label class="filter-field"><span>Outcome</span><select id="outcome" aria-label="Outcome" hidden></select></label>
+          </div>
+          <button type="button" id="resetFilters" hidden>Clear filters</button>
         </div>
         <section id="hermesDiscovery" aria-label="Hermes profile discovery" hidden>
-          <div class="row">
-            <h2>Hermes profiles</h2>
+          <div class="row section-header">
+            <h2>Discover Hermes profiles</h2>
             <button id="manualHermes" type="button">Add profile manually</button>
           </div>
           <div id="discoveryResults"></div>
@@ -112,16 +96,15 @@
       <p id="impact"></p>
       <div id="impactApps"></div>
       <div class="row">
-        <button id="cancel">Cancel</button
-        ><button class="primary" id="go"></button>
+        <button id="cancel">Cancel</button>
+        <button class="primary" id="go"></button>
       </div>
     </dialog>
     <dialog id="workspace" aria-labelledby="appName">
       <div class="row">
-        <strong id="appName"></strong
-        ><a id="external" target="_blank" rel="noopener noreferrer"
-          >Open in new tab</a
-        ><button id="close">Close app</button>
+        <strong id="appName"></strong>
+        <a id="external" target="_blank" rel="noopener noreferrer">Open in new tab</a>
+        <button id="close">Close app</button>
       </div>
       <div id="frame"></div>
     </dialog>

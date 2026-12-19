@@ -12,21 +12,13 @@
     hermes: "Hermes",
     openclaw: "OpenClaw",
   };
-  const tabs = [
-    "Overview",
-    "Hermes",
-    "OpenClaw",
-    "Agents",
-    "Machines",
-    "Services",
-    "Applications",
-    "Activity",
-    "Setup",
-  ];
-  const views = [
-    "overview", "hermes", "openclaw", "agents", "machines", "services",
-    "applications", "activity", "setup",
-  ];
+  const navSections = {
+    "Inventory": ["Overview", "Agents", "Machines", "Services", "Applications"],
+    "Runtimes": ["Hermes", "OpenClaw"],
+    "Operations": ["Activity", "Setup"],
+  };
+  const tabs = Object.values(navSections).flat();
+  const views = tabs.map((name) => name.toLowerCase());
   const serviceStates = ["Running", "Stopped", "Failed", "Unavailable", "Other", "No unit"];
   const outcomes = ["pending", "unknown", "refused", "failed", "verified", "passed"];
   const findings = {
@@ -95,6 +87,42 @@
   }
   const badge = (label, tone = "") => el("span", label, "badge " + tone);
   const text = (x) => el("p", x);
+  const number = new Intl.NumberFormat();
+  function expand(id, open) {
+    $(id).setAttribute("aria-expanded", String(open));
+  }
+  function updateFilters() {
+    const options = filters.slice(1).map($).filter((field) => !field.hidden);
+    const active = options.filter((field) => field.value).length;
+    $("filterToggle").textContent = active ? `Filters (${active})` : "Filters";
+    $("resetFilters").hidden = !active && !$("query").value;
+  }
+  function directory(cards, labels = []) {
+    const list = box("inventory-list");
+    if (labels.length) {
+      const heading = box("inventory-head", ...labels.map((label) => el("span", label)));
+      heading.setAttribute("aria-hidden", "true");
+      list.append(heading);
+    }
+    list.append(...cards);
+    return list;
+  }
+  function labelField(field, label) {
+    const wrapper = el("label", null, "filter-field");
+    wrapper.append(el("span", label), field);
+    return wrapper;
+  }
+  function menuButton(name, path, action) {
+    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    icon.setAttribute("viewBox", "0 0 24 24");
+    icon.setAttribute("aria-hidden", "true");
+    const shape = document.createElementNS(icon.namespaceURI, "path");
+    shape.setAttribute("d", path);
+    icon.append(shape);
+    const button = btn(name, action);
+    button.prepend(icon);
+    return button;
+  }
   function select(id, label, items) {
     const e = $(id),
       prev = e.value;
@@ -156,6 +184,8 @@
   function navigate(name, apply = () => {}) {
     saveRoute();
     tab = name;
+    expand("menu", false);
+    expand("filterToggle", false);
     inspectedAgent = null;
     inspectedMachine = null;
     pageNumber = 1;
@@ -184,6 +214,9 @@
     discovery = null;
     setupDefaults = null;
     $("discoveryResults").replaceChildren();
+    $("overviewMetrics").replaceChildren();
+    expand("menu", false);
+    expand("filterToggle", false);
     $("hermesDiscovery").hidden = true;
     $("confirm").close();
     $("workspace").close();
@@ -206,6 +239,9 @@
     $("shell").hidden = true;
     $("login").hidden = false;
     $("problem").textContent = message;
+    $("problem").classList.toggle("error", Boolean(message));
+    if (message === "Access key not accepted.") $("key").setAttribute("aria-invalid", "true");
+    else $("key").removeAttribute("aria-invalid");
     $("key").focus();
     $("refresh").disabled = false;
     $("signin").querySelector("button").disabled = false;
@@ -243,9 +279,11 @@
     $("time").textContent = "Updating inventory…";
     if (!$("shell").hidden) render(tab === "Activity");
     const refreshSource = async (name) => {
+      let entering = false;
       try {
         const data = await api(name);
         if (session !== current) return;
+        entering = $("shell").hidden;
         absorbSource(name, data, started);
         $("login").hidden = true;
         $("shell").hidden = false;
@@ -261,6 +299,7 @@
         if (session === current) {
           loading.delete(name);
           publishRefresh(message);
+          if (entering) focusContent();
         }
       }
     };
@@ -543,18 +582,18 @@
   function paginate(items, draw, empty) {
     const out = $("content");
     if (!items.length) {
-      out.append(text(empty));
+      out.append(el("p", empty, "empty-state"));
       return;
     }
     const pages = Math.ceil(items.length / pageSize);
     pageNumber = Math.min(pageNumber, pages);
     const start = (pageNumber - 1) * pageSize;
     const end = Math.min(start + pageSize, items.length);
-    const status = el("span", `${start + 1}–${end} of ${items.length}`, "results-count");
+    const status = el("span", `${number.format(start + 1)}–${number.format(end)} of ${number.format(items.length)}`, "results-count");
     status.setAttribute("role", "status");
     const controls = box("row result-pages", status);
     if (pages > 1) {
-      for (const [label, offset, direction] of [["Previous page", -1, "previous"], ["Next page", 1, "next"]]) {
+      for (const [label, offset, direction] of [["Previous", -1, "previous"], ["Next", 1, "next"]]) {
         const b = btn(label, () => {
           pageNumber += offset;
           saveRoute();
@@ -563,6 +602,7 @@
           (next || out.querySelector(".result-pages button:not(:disabled)"))?.focus();
         });
         b.dataset.page = direction;
+        b.setAttribute("aria-label", label + " page");
         b.disabled = pageNumber + offset < 1 || pageNumber + offset > pages;
         controls.append(b);
       }
@@ -579,26 +619,24 @@
     pageNumber = 1;
     updateRoute();
     render();
-    $("finding").focus();
+    const selector = coverage ? ".stat-action" : `[data-finding="${value}"]`;
+    $("overviewSummary").querySelector(selector)?.focus({ preventScroll: true });
   }
   function resource({ m, r, agentId }) {
     const label = hermesLabel(m, r);
-    const row = box(
-      "card",
-      box("row", el("h3", r.id), badge(names[r.kind])),
-      el("small", [m.id, ...r.agents].join(" · ")),
-      box("row", ...observations(r)),
-    );
-    if (label && label !== r.id) row.prepend(el("strong", label, "profile-label"));
+    const identity = box("item-identity", el("h3", r.id),
+      el("small", [m.id, ...r.agents].join(" · ")));
+    if (label && label !== r.id) identity.prepend(el("strong", label, "profile-label"));
     if (agentId && !r.agents.length)
-      row.append(el("small", "Grouped by its own resource ID"));
-    if (r.unit) row.append(el("code", r.unit));
+      identity.append(el("small", "Grouped by its own resource ID"));
+    const observationsGroup = box("item-observations", box("row", ...observations(r)));
+    if (r.unit) observationsGroup.append(el("code", r.unit));
     if (r.service) {
       if (serviceState(r) === "Running")
-        row.append(
+        observationsGroup.append(
           el("strong", `Uptime · ${uptime(r.service.uptime_seconds)}`),
         );
-      row.append(
+      observationsGroup.append(
         el(
           "small",
           `${r.service.pid ? "PID " + r.service.pid : "No main PID"} · ${r.service.restarts} automatic restarts · Unit file: ${r.service.unit_file_state || "unknown"}`,
@@ -621,10 +659,10 @@
     }
     if (!controls.childElementCount)
       controls.append(el("small", "Observation only"));
-    if (tab === "Overview")
+    if (tab === "Overview" || (tab === "Hermes" && r.presence !== "unconfigured"))
       controls.append(inspectMachineButton(m.id, r.id));
-    row.append(controls);
-    return row;
+    return box("card inventory-row", identity, box("item-kind", badge(names[r.kind])),
+      observationsGroup, controls);
   }
   function hermesLabel(m, r) {
     return r.kind === "hermes" && discovery?.node === m.id
@@ -665,11 +703,12 @@
     const panel = $("discoveryResults");
     panel.replaceChildren();
     if (!node) {
-      panel.append(text("Select a machine to discover profiles in its approved Hermes roots."));
+      panel.append(text("Choose a machine to discover profiles in its approved Hermes roots and review policy additions."));
       return;
     }
     const machine = fleet.find((m) => m.id === node);
-    if (machine) panel.append(text(`${machine.transport === "ssh" ? "SSH machine" : "Local machine"} · ${node}`));
+    if (machine) panel.append(box("row discovery-context", badge(machine.transport === "ssh" ? "SSH machine" : "Local machine"),
+      el("strong", node)));
     const { data, unavailable } = discovery || {};
     if (!data) {
       const message = unavailable
@@ -696,7 +735,7 @@
     for (const entry of data.roots) root.add(new Option(entry.id, entry.id));
     const query = el("input");
     query.type = "search";
-    query.placeholder = "Search profile name or ID";
+    query.placeholder = "Name or ID";
     query.setAttribute("aria-label", "Search Hermes profiles");
     const results = el("div");
     const review = el("div");
@@ -719,18 +758,39 @@
       const profile = el("select");
       profile.setAttribute("aria-label", "Discovered profile");
       profile.add(new Option("Choose a profile", ""));
-      for (const p of options) {
-        const name = p.display_name && p.display_name !== p.id ? `${p.display_name} (${p.id})` : p.id;
-        const status = p.registered.length ? "Registered" : "Discovered";
-        profile.add(new Option(`${name} · ${status}`, p.id));
+      const groups = {
+        "Already registered": options.filter((p) => p.registered.length),
+        "Available to register": options.filter((p) => !p.registered.length && p.can_register),
+        "Requires manual setup": options.filter((p) => !p.registered.length && !p.can_register),
+      };
+      const counts = box("row discovery-counts");
+      for (const [label, entries] of Object.entries(groups)) {
+        if (!entries.length) continue;
+        const group = el("optgroup");
+        group.label = label;
+        for (const p of entries) {
+          const name = p.display_name && p.display_name !== p.id ? `${p.display_name} (${p.id})` : p.id;
+          const status = p.registered.length ? "Registered" : "Discovered";
+          group.append(new Option(`${name} · ${status}`, p.id));
+        }
+        profile.append(group);
+        const registered = label === "Already registered";
+        counts.append(badge(`${registered ? "Registered" : label} · ${number.format(entries.length)}`, registered ? "good" : ""));
       }
       profile.onchange = () => {
         review.replaceChildren();
         const entry = options.find((p) => p.id === profile.value);
         if (!entry) return;
-        review.append(el("h3", entry.display_name || entry.id), text(`${node} / ${root.value} / ${entry.id}`));
+        const status = entry.registered.length ? "Registered"
+          : entry.can_register ? "Available to register" : "Requires manual setup";
+        review.append(
+          box("row profile-heading", el("h3", entry.display_name || entry.id),
+            badge(status, entry.registered.length ? "good" : "")),
+          text(`${node} / ${root.value} / ${entry.id}`),
+        );
         if (entry.registered.length) {
-          review.append(text(`Current policy resources: ${entry.registered.join(", ")}.`));
+          review.append(text(`Current policy resources: ${entry.registered.join(", ")}.`),
+            box("row", ...entry.registered.map((resource) => inspectMachineButton(node, resource))));
         } else if (entry.can_register) {
           const details = el("details");
           const preview = el("div");
@@ -769,7 +829,8 @@
             } catch (error) {
               if (!isCurrent()) return;
               if (error.message === "401") logout("Access key not accepted.");
-              else preview.replaceChildren(text("The policy addition is unavailable. Refresh or use manual setup."));
+              else preview.replaceChildren(el("p",
+                "The policy addition is unavailable. Close and reopen this review to retry, or use manual setup.", "warning"));
             }
           }
           new MutationObserver(refreshPreview).observe(details, {
@@ -781,11 +842,13 @@
           review.append(text("Choose an unused resource ID in manual setup. An automatic policy addition is unavailable."));
         }
       };
-      results.append(text(`${options.length} ${options.length === 1 ? "profile" : "profiles"}`), profile);
+      results.append(counts, labelField(profile, "Discovered profile"));
     };
     root.onchange = fill;
     query.oninput = fill;
-    panel.append(box("row hermes-filters", root, query), results, review);
+    const fields = box("hermes-filters", labelField(root, "Approved root"),
+      labelField(query, "Search profiles"));
+    panel.append(box("discovery-workspace", box("discovery-selector", fields, results), review));
     fill();
   }
   function syncDiscovery(node) {
@@ -813,7 +876,7 @@
     focusContent("machine-detail-title");
   }
   function inspectMachineButton(id, target = "") {
-    const b = btn(target ? "Inspect resource" : "Inspect machine", () => inspectMachine(id, target));
+    const b = btn(target ? "Inspect resource" : "Inspect machine", () => inspectMachine(id, target), "inspect");
     b.setAttribute("aria-label", target ? `Inspect resource ${id} / ${target}` : `Inspect machine ${id}`);
     return b;
   }
@@ -822,7 +885,7 @@
     const title = el("h2", `Machine: ${id}`);
     title.id = "machine-detail-title";
     title.tabIndex = -1;
-    out.append(btn("Back to results", () => history.back()), title);
+    out.append(btn("Back to results", () => history.back(), "back-button"), title);
     if (m?.online) {
       out.append(text([`Reporting • ${m.transport.toUpperCase()}`, m.group, `${m.resources.length} observed resources`].filter(Boolean).join(" · ")));
       const matches = target ? m.resources.filter((r) => r.id === target) : m.resources;
@@ -851,7 +914,7 @@
     title.id = "agent-detail-title";
     title.tabIndex = -1;
     out.append(
-      btn("Back to agents", backToAgents),
+      btn("Back to agents", backToAgents, "back-button"),
       title,
       text(
         "Exact logical ID across all machines. Home, Hermes and OpenClaw entries without declared agent IDs use their own resource ID. Grouping does not establish live routing or application health.",
@@ -900,15 +963,19 @@
   }
   function receiptCard(receipt) {
     const { action, node, id, outcome, revision, ticket, time } = receipt;
-    const inspect = btn("Inspect current target", () => inspectMachine(node, id));
+    const inspect = btn("Inspect current target", () => inspectMachine(node, id), "inspect");
     inspect.dataset.inspectTarget = "";
     const details = el("details");
     details.dataset.ticket = ticket;
+    const metadata = el("dl", null, "receipt-facts");
+    for (const [label, value] of [["Ticket", ticket], ["Observed revision", revision]]) {
+      const description = el("dd");
+      description.append(el("code", value));
+      metadata.append(el("dt", label), description);
+    }
     details.append(
       el("summary", "Receipt"),
-      el("code", ticket),
-      text("Observed revision"),
-      el("code", revision),
+      metadata,
       text("Recovery links use current registrations."),
       inspect,
     );
@@ -918,7 +985,8 @@
     return box("card event",
       box("row",
         el("strong", `${cap(action)} · ${node} / ${id}`),
-        badge(cap(outcome), ["verified", "passed"].includes(outcome) ? "good" : "warn"),
+        badge(cap(outcome), ["verified", "passed"].includes(outcome) ? "good"
+          : ["failed", "refused"].includes(outcome) ? "bad" : "warn"),
       ),
       el("small", new Date(time * 1000).toLocaleString()),
       outcome === "unknown"
@@ -984,7 +1052,11 @@
       delete out.dataset.view;
       out.replaceChildren();
     }
-    $("title").textContent = tab;
+    if ($("title").textContent !== tab) $("title").textContent = tab;
+    $("filters").dataset.view = views[tabs.indexOf(tab)];
+    const overview = $("overviewSummary");
+    overview.hidden = tab !== "Overview" || !available.fleet;
+    $("overviewMetrics").replaceChildren();
     $("scope").textContent = agentInspection ? "All machines"
       : machineInspection ? inspectedMachine.id
         : [group, host].filter(Boolean).join(" / ") || "All machines";
@@ -998,6 +1070,7 @@
     $("group").disabled = !available.fleet;
     $("filters").hidden = tab === "Setup" || !!agentInspection || !!machineInspection;
     $("tools").hidden = tab === "Setup";
+    updateFilters();
     syncDiscovery(host);
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
@@ -1005,8 +1078,16 @@
       setupDefaults = null;
       return;
     }
+    const columns = {
+      Overview: ["Resource or machine", "Product", "Observation", "Actions"],
+      Agents: ["Agent", "Products", "Coverage", "Actions"],
+      Machines: ["Machine", "State", "Inventory", "Actions"],
+      Services: ["Service or resource", "Product", "Observation", "Actions"],
+      Applications: ["Application", "Binding", "", "Actions"],
+    };
     function grid(cards, empty) {
-      out.append(cards.length ? box("grid", ...cards) : text(empty));
+      out.append(cards.length ? directory(cards, agentInspection || machineInspection
+        ? columns.Overview : columns[tab]) : el("p", empty, "empty-state"));
     }
     if (agentInspection) {
       renderAgent(out, grid, agentInspection);
@@ -1043,21 +1124,24 @@
       const issues = inventory.filter((row) => row.findings.length);
       const stats = box("stats");
       for (const [label, count, finding] of [
-        ["Machines reporting", `${machines.length - offline.length} / ${machines.length}`],
-        ["Inventory unavailable", offline.length, "offline"],
-        ["Observed resources", inventory.length],
-        ["Resources with findings", issues.length],
+        ["Machines reporting", `${number.format(machines.length - offline.length)} / ${number.format(machines.length)}`],
+        ["Unavailable machines", number.format(offline.length), "offline"],
+        ["Observed resources", number.format(inventory.length)],
+        ["Resources with findings", number.format(issues.length)],
       ]) {
-        const stat = box("stat", el("strong", count), el("small", label));
-        if (finding)
-          stat.append(btn("View unavailable machines", () => applyFinding(finding, true)));
-        stats.append(stat);
+        const reading = box("stat", el("small", label), el("strong", count));
+        if (finding) {
+          const action = btn(label, () => applyFinding(finding, true), "stat-action");
+          action.setAttribute("aria-label", "View unavailable machines");
+          action.setAttribute("aria-pressed", String(selectedFinding === finding));
+          action.replaceChildren(...reading.childNodes);
+          action.lastElementChild.id = "unavailable-count";
+          action.setAttribute("aria-describedby", "unavailable-count");
+          stats.append(action);
+        } else stats.append(reading);
       }
-      out.append(stats);
-      out.append(text(
-        "Machine coverage follows the group and machine filters. Resource counts also follow search and product. An unavailable machine has unknown resources.",
-      ));
-      out.append(
+      $("overviewMetrics").append(
+        stats,
         box(
           "row findings",
           ...[["attention", "Need attention", issues.length + matchingOffline.length],
@@ -1065,8 +1149,9 @@
             ["path", "Path findings", inventory.filter((row) => row.findings.includes("path")).length],
             ["tcp", "TCP findings", inventory.filter((row) => row.findings.includes("tcp")).length],
           ].map(([value, label, count]) => {
-            const b = btn(`${label} · ${count}`, () => applyFinding(value));
+            const b = btn(`${label} · ${number.format(count)}`, () => applyFinding(value));
             b.setAttribute("aria-pressed", String(selectedFinding === value));
+            b.dataset.finding = value;
             return b;
           }),
         ),
@@ -1083,22 +1168,30 @@
       out.append(el("h2", selectedFinding ? findings[selectedFinding] : "Inventory results"));
       paginate([...visibleMachines, ...visibleRows], (page) => grid(page.map((row) => {
         if (row.r) return resource(row);
-        return box("card offline-card", el("h3", row.m.id),
-          badge("Inventory unavailable", "warn"),
-          el("small", [row.m.group, row.m.transport.toUpperCase()].filter(Boolean).join(" · ")),
-          inspectMachineButton(row.m.id),
+        return box("card inventory-row offline-card",
+          box("item-identity", el("h3", row.m.id),
+            el("small", [row.m.group, row.m.transport.toUpperCase()].filter(Boolean).join(" · "))),
+          box("item-kind", badge("Machine")),
+          box("item-observations", badge("Inventory unavailable", "warn")),
+          box("row controls", inspectMachineButton(row.m.id)),
         );
-      })), selectedFinding ? "No matching findings." : "No matching resources reported.");
+      })), selectedFinding ? "No matching findings."
+        : q || group || host || kind ? "No matching resources reported."
+          : "No resources reported by the current machines.");
     } else if (runtimeViews[tab]) {
       const { kind: runtime, root, roots, setup, note, showEmptyMachines } =
         runtimeViews[tab];
       const product = names[runtime];
       out.append(
-        text(
-          `Only ${product} services (kind="${runtime}") can link to ${root}s. A ${root}'s own unit is linked directly. A separate ${product} unit on the same machine must explicitly list a ${root} agent ID (the ${root}'s own ID if none are set). Generic Gateway services (kind="gateway") are listed separately in Services. A running ${product} gateway does not establish that an agent is responding.`,
-        ),
+        el("h2", runtime === "hermes" ? "Registered profiles and services" : "Registered state roots and services"),
+        text(`Inspect reported ${root}s and their linked ${product} services.`),
       );
-      if (note) out.append(text(note));
+      const linkage = el("details", null, "runtime-note");
+      linkage.append(el("summary", "How Manager links services"), text(
+        `Only ${product} services (kind="${runtime}") can link to ${root}s. A ${root}'s own unit is linked directly. A separate ${product} unit on the same machine must explicitly list a ${root} agent ID (the ${root}'s own ID if none are set). Generic Gateway services (kind="gateway") are listed separately in Services. A running ${product} gateway does not establish that an agent is responding.`,
+      ));
+      if (note) linkage.append(text(note));
+      out.append(linkage);
       const entries = [];
       for (const m of machines) {
         if (!m.online) {
@@ -1111,7 +1204,7 @@
           match(m.id, m.group, r.id, hermesLabel(m, r), r.unit, ...r.agents),
         );
         if (!selected.length) {
-          if (showEmptyMachines && !q) entries.push({ m, label: "empty" });
+          if ((showEmptyMachines || host === m.id) && !q) entries.push({ m, label: "empty" });
           continue;
         }
         const units = runtimeResources.filter((r) => r.unit);
@@ -1154,46 +1247,29 @@
           }
           if (label !== currentLabel) {
             currentLabel = label;
-            section = box("grid");
+            section = directory([], ["Resource", "Product", "Observation", "Actions"]);
             out.append(el("h3", label), section);
           }
           const card = resource(entry);
           if (links) {
-            if (!links.length) card.append(badge(`No linked ${product} service`, "warn"));
-            if (links.length > 1) card.append(badge("Multiple service links · review ownership", "warn"));
+            const observations = card.querySelector(".item-observations");
+            if (!links.length) observations.append(badge(`No linked ${product} service`, "warn"));
+            if (links.length > 1) observations.append(badge("Multiple service links · review ownership", "warn"));
             for (const u of links)
-              if (u !== r) card.append(text(`Linked ${product} service: ${u.id} · ${serviceState(u)}`));
+              if (u !== r) observations.append(text(`Linked ${product} service: ${u.id} · ${serviceState(u)}`));
           }
           section.append(card);
         }
       }, `No matching ${product} entries reported. ${setup}`);
     } else if (tab === "Machines") {
       const matches = machines.filter((m) => match(m.id, m.group, m.transport));
-      paginate(matches, (page) => grid(
-        page.map((m) =>
-            box(
-              "card",
-              box(
-                "row",
-                el("h3", m.id),
-                badge(
-                  m.online ? "Reporting" : "Unavailable",
-                  m.online ? "good" : "warn",
-                ),
-              ),
-              text(
-                [
-                  m.group,
-                  m.transport.toUpperCase(),
-                  m.online ? `${m.resources.length} resources` : "No inventory",
-                ]
-                  .filter(Boolean)
-                  .join(" · "),
-              ),
-              inspectMachineButton(m.id),
-            ),
-          )),
-        "No matching machines.");
+      paginate(matches, (page) => grid(page.map((m) =>
+        box("card inventory-row",
+          box("item-identity", el("h3", m.id), el("small", [m.group, m.transport.toUpperCase()].filter(Boolean).join(" · "))),
+          box("item-kind", badge(m.online ? "Reporting" : "Unavailable", m.online ? "good" : "warn")),
+          box("item-observations", el("small", m.online ? `${number.format(m.resources.length)} resources` : "No inventory")),
+          box("row controls", inspectMachineButton(m.id)),
+        ))), "No matching machines.");
     } else if (tab === "Agents") {
       const index = new Map();
       for (const row of rows) {
@@ -1203,21 +1279,20 @@
         }
       }
       const offline = machines.filter((m) => !m.online).length;
-      if (offline)
-        out.append(
-          text(`${offline} machines in scope are unavailable. Their agent IDs are unknown.`),
-        );
+      if (offline) out.append(el("p",
+        `${number.format(offline)} ${offline === 1 ? "machine in scope is" : "machines in scope are"} unavailable. Agent IDs on ${offline === 1 ? "that machine are" : "those machines are"} unknown.`,
+        "warning"));
       paginate(sorted(index.keys()), (page) => grid(page.map((id) => {
         const items = index.get(id);
         const hostCount = new Set(items.map(({ m }) => m.id)).size;
-        const inspect = btn("Inspect agent", () => inspectAgent(id));
+        const inspect = btn("Inspect agent", () => inspectAgent(id), "inspect");
         inspect.setAttribute("aria-label", `Inspect agent ${id}`);
         inspect.dataset.agentId = id;
-        return box("card",
-          el("h3", id),
-          el("small", `${items.length} matching resources across ${hostCount} reporting ${hostCount === 1 ? "machine" : "machines"}`),
-          box("row", ...sorted(new Set(items.map(({ r }) => names[r.kind]))).map((name) => badge(name))),
-          inspect,
+        return box("card inventory-row",
+          box("item-identity", el("h3", id)),
+          box("row item-kind", ...sorted(new Set(items.map(({ r }) => names[r.kind]))).map((name) => badge(name))),
+          box("item-observations", el("small", `${number.format(items.length)} matching ${items.length === 1 ? "resource" : "resources"} across ${number.format(hostCount)} reporting ${hostCount === 1 ? "machine" : "machines"}`)),
+          box("row controls", inspect),
         );
       })), "No matching agents reported.");
     } else if (tab === "Services") {
@@ -1231,7 +1306,7 @@
             "stat",
             el(
               "strong",
-              services.filter(({ r }) => serviceState(r) === label).length,
+              number.format(services.filter(({ r }) => serviceState(r) === label).length),
             ),
             el("small", label),
           ),
@@ -1270,13 +1345,12 @@
         page.map((a) => {
             const state = bindingState(a);
             return box(
-              "card",
-              el("h3", a.name),
-              el("small", a.node + " / " + a.resource),
-              badge(state, state === "Resource reported" ? "good" : "warn"),
-              absentBindings.has(bindingKey(a))
-                ? text("Check the binding against the current node policy.")
-                : box("row", launch(a)),
+              "card inventory-row",
+              box("item-identity", el("h3", a.name), el("small", a.node + " / " + a.resource)),
+              box("item-kind", badge(state, state === "Resource reported" ? "good" : "warn")),
+              box("item-observations", absentBindings.has(bindingKey(a))
+                ? text("Check the binding against the current node policy.") : ""),
+              box("row controls", absentBindings.has(bindingKey(a)) ? "" : launch(a)),
             );
           })),
         "No matching application bindings.");
@@ -1289,15 +1363,40 @@
       renderActivity(matching, preserveReading);
     }
   }
-  for (const name of tabs)
-    $("shell")
-      .querySelector("nav")
-      .append(
-        btn(name, () => {
-          if (tab !== name || inspectedAgent || inspectedMachine) navigate(name);
-          focusContent();
-        }),
-      );
+  const navIcons = {
+    Overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    Agents: "M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M20 21v-2a4 4 0 0 0-2-3.5M14 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM17 4a3 3 0 0 1 0 6",
+    Machines: "M3 4h18v7H3zM3 13h18v7H3zM6 7.5h1M6 16.5h1M11 7.5h6M11 16.5h6",
+    Services: "M3 12h4l3-7 4 14 3-7h4",
+    Applications: "M3 4h18v16H3zM3 8h18M6 6h1",
+    Hermes: "M3 5h7l3 4h8v10H3zM8 14h8",
+    OpenClaw: "M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10",
+    Activity: "M7 3h13v18H7zM4 6v12M10 8h7M10 12h7M10 16h5",
+    Setup: "M9 4h6v3h4v13H5V7h4zM9 7h6M9 12h6M9 16h6",
+  };
+  for (const [label, routes] of Object.entries(navSections)) {
+    const group = box("nav-group", el("span", label, "nav-label"));
+    for (const name of routes) group.append(menuButton(name, navIcons[name], () => {
+      if (tab !== name || inspectedAgent || inspectedMachine) navigate(name);
+      expand("menu", false);
+      window.scrollTo(0, 0);
+      focusContent();
+    }));
+    $("navigation").querySelector("nav").append(group);
+  }
+  for (const id of ["menu", "filterToggle"]) {
+    $(id).onclick = () => expand(id, $(id).getAttribute("aria-expanded") !== "true");
+  }
+  for (const [container, control] of [["navigation", "menu"], ["filters", "filterToggle"]]) {
+    const collapse = (event) => {
+      if (event.key !== "Escape" || $(control).getAttribute("aria-expanded") !== "true") return;
+      event.preventDefault();
+      expand(control, false);
+      $(control).focus();
+    };
+    $(container).addEventListener("keydown", collapse);
+    if (!$(container).contains($(control))) $(control).addEventListener("keydown", collapse);
+  }
   select("product", "All products", Object.entries(names));
   select("finding", findings[""], Object.entries(findings).filter(([id]) => id));
   select("serviceState", "All service states", serviceStates.map((s) => [s, s]));
@@ -1355,6 +1454,11 @@
   }, 5000);
   $("refresh").onclick = () => refresh();
   $("logout").onclick = () => logout();
+  $("key").oninput = () => {
+    $("key").removeAttribute("aria-invalid");
+    $("problem").classList.remove("error");
+    $("problem").textContent = "";
+  };
   $("signin").onsubmit = (e) => {
     e.preventDefault();
     if (busy) return;
@@ -1363,6 +1467,7 @@
     if (!key) return;
     session++;
     restoreRoute(history.state);
+    $("problem").classList.remove("error");
     $("problem").textContent = "Connecting…";
     refresh();
   };

@@ -219,6 +219,7 @@ unit='manager-test-${randomBytes(8).toString("hex")}.service'
       page.getByRole("button", { name, exact: true }).click();
     await click("Sign in");
     const content = page.locator("#content");
+    await content.getByRole("heading", { name: "generic-gateway", exact: true }).waitFor();
     await click("Services");
     const genericGateway = content.locator(".card").filter({
       has: page.getByRole("heading", { name: "generic-gateway", exact: true }),
@@ -245,6 +246,7 @@ unit='manager-test-${randomBytes(8).toString("hex")}.service'
       0,
     );
     assert.match(gatewayOnly, /No linked Hermes service/);
+    await hermes.getByText("How Manager links services", { exact: true }).press("Enter");
     const explanation = await hermes.getByText(/^Only Hermes services/).innerText();
     assert.match(
       explanation,

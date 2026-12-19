@@ -2,8 +2,8 @@
 // Plans stay in the operator's browser. No SSH destination, path or command is sent to the API.
 function setupGuide(out, products, defaults = null, checkHermesHelper) {
   const tasks = {
-    register: "Register a machine or component",
-    hermes: "Add a Hermes profile to an existing machine",
+    register: "Register machine or component",
+    hermes: "Add a Hermes profile",
     create: "Create an Agent Home",
     import: "Migrate from Hermes",
     openclaw: "Migrate from OpenClaw",
@@ -44,21 +44,18 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
     ],
     sha: ["Trusted SHA-256 (optional for planning)", ""],
   };
-  const layout = {
+  const registrationSections = {
     register: [
-      "scope",
-      "node",
-      "access",
-      "policy",
-      "kind",
-      "id",
-      "agent",
-      "unit",
-      "location",
-      "port",
-      "app",
+      ["Machine", ["scope", "node", "access", "policy"]],
+      ["Component", ["kind", "id", "agent"]],
+      ["Observation and application", ["location", "unit", "port", "app"]],
     ],
-    hermes: ["node", "policy", "id", "agent", "display", "location"],
+    hermes: [
+      ["Machine", ["node", "policy"]],
+      ["Hermes profile", ["id", "agent", "display", "location"]],
+    ],
+  };
+  const layout = {
     create: ["name", "runtime", "dest", "cli"],
     import: ["source", "profile", "name", "runtime", "dest", "cli"],
     openclaw: ["workspace", "name", "runtime", "dest", "cli"],
@@ -80,19 +77,20 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
   const heading = element("label", "Task");
   heading.append(task);
   const inputs = element("div");
-  inputs.className = "grid";
+  inputs.className = "setup-fields";
   const submit = element("button", "Build instructions");
   submit.className = "primary";
   const plan = element("div");
   plan.id = "plan";
   plan.setAttribute("aria-live", "polite");
   const capability = element("div");
+  capability.className = "capability";
   const status = element("p");
   status.setAttribute("role", "status");
   const retry = element("button", "Check helper again");
   retry.type = "button";
   capability.append(status, retry);
-  form.append(heading, inputs, capability, submit, plan);
+  form.append(heading, inputs, submit, plan);
   out.append(
     element(
       "p",
@@ -102,20 +100,39 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
   );
   let helperCheck = 0;
   let namedFor = "";
+  function clearPlan() {
+    const invalid = form.querySelector('[aria-invalid="true"]');
+    if (invalid) {
+      invalid.removeAttribute("aria-invalid");
+      invalid.removeAttribute("aria-describedby");
+    }
+    plan.replaceChildren();
+  }
+  function validation(message, field) {
+    const error = element("p", message);
+    error.id = "setup-error";
+    error.className = "validation";
+    plan.append(error);
+    if (field) {
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("aria-describedby", error.id);
+      field.focus();
+    }
+  }
   async function checkHelper() {
     const check = ++helperCheck;
     const { node, display } = form.elements;
     const selected = node.value;
     namedFor = "";
     display.disabled = true;
-    plan.replaceChildren();
+    clearPlan();
     retry.disabled = true;
     status.textContent = "Checking helper support. A compatible addition without a display name is available.";
     const canCheck = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(selected) && checkHermesHelper;
     const supported = canCheck && await checkHermesHelper(selected);
     if (check !== helperCheck || !form.isConnected || task.value !== "hermes" || node.value !== selected) return;
     retry.disabled = false;
-    if (plan.childElementCount && supported)
+    if (plan.querySelector("pre") && supported)
       status.textContent = "This helper supports display names. Build instructions again to use a name.";
     else if (supported)
       status.textContent = "This helper supports display names and check-policy.";
@@ -138,25 +155,38 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
   function reset() {
     ++helperCheck;
     namedFor = "";
-    capability.hidden = task.value !== "hermes";
-    plan.replaceChildren();
+    clearPlan();
     inputs.replaceChildren();
-    for (const f of layout[task.value]) {
-      const [title, initial] = fields[f],
-        label = element("label", title),
-        i = element(Array.isArray(initial) ? "select" : "input");
-      i.name = f;
+    function field(name) {
+      const [title, initial] = fields[name];
+      const label = element("label", title);
+      const control = element(Array.isArray(initial) ? "select" : "input");
+      control.name = name;
       if (Array.isArray(initial)) {
-        const labels = f === "kind" ? products : f === "scope" ? registration : {};
-        for (const x of initial) i.add(new Option(labels[x] ?? x, x));
-        if (f === "kind") i.value = "home";
-      } else i.value = f === "node" && defaults?.node ? defaults.node : initial;
-      if (f === "port") {
-        i.inputMode = "numeric";
-        i.placeholder = "1–65535";
+        const labels = name === "kind" ? products : name === "scope" ? registration : {};
+        for (const value of initial) control.add(new Option(labels[value] ?? value, value));
+        if (name === "kind") control.value = "home";
+      } else control.value = name === "node" && defaults?.node ? defaults.node : initial;
+      if (name === "port") {
+        control.inputMode = "numeric";
+        control.placeholder = "1–65535";
       }
-      label.append(i);
-      inputs.append(label);
+      label.append(control);
+      return label;
+    }
+    const groups = registrationSections[task.value] || [["", layout[task.value]]];
+    for (const [title, names] of groups) {
+      const fields = element("div");
+      fields.className = "grid";
+      fields.append(...names.map(field));
+      if (!title) {
+        inputs.append(fields);
+        continue;
+      }
+      if (task.value === "hermes" && title === "Hermes profile") inputs.append(capability);
+      const section = element("fieldset");
+      section.append(element("legend", title), fields);
+      inputs.append(section);
     }
     if (task.value === "register") {
       registerFields();
@@ -169,12 +199,12 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
   if (defaults?.kind === "hermes") task.value = "hermes";
   reset();
   form.oninput = (event) => {
-    plan.replaceChildren();
+    clearPlan();
     if (task.value === "hermes" && event.target.name === "node") checkHelper();
   };
   form.onsubmit = (e) => {
     e.preventDefault();
-    plan.replaceChildren();
+    clearPlan();
     const v = Object.fromEntries(new FormData(form)),
       mode = task.value;
     for (const [f, s] of Object.entries(v)) {
@@ -251,17 +281,21 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
         guidance = "Use a physical absolute path on the selected machine.";
       }
       if (!valid) {
-        plan.textContent = `Check ${fields[f][0]}. ${guidance}`;
+        validation(`Check ${fields[f][0]}. ${guidance}`, form.elements[f]);
         return;
       }
     }
     const step = (title, note, code) => {
-      plan.append(element("h2", title), element("p", note));
-      if (code) plan.append(element("pre", code));
+      if (!plan.childElementCount) plan.append(element("h2", "Instructions"));
+      const block = element("section");
+      block.className = "plan-step";
+      block.append(element("h3", title), element("p", note));
+      if (code) block.append(element("pre", code));
+      plan.append(block);
     };
     if (mode === "hermes") {
       if (!v.location) {
-        plan.textContent = "Enter the exact profile home, including the profile directory for a named profile.";
+        validation("Enter the exact profile home, including the profile directory for a named profile.", form.elements.location);
         return;
       }
       const quoteShell = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
@@ -287,10 +321,10 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
     }
     if (mode === "register") {
       if (!v.location && !v.unit && !v.port) {
-        plan.textContent =
-          v.kind === "manager"
-            ? "Provide a loopback TCP port from 1 to 65535. Agent Manager only supports a port probe."
-            : "Provide a local path, user service or loopback TCP port.";
+        if (v.kind === "manager")
+          validation("Provide a loopback TCP port from 1 to 65535. Agent Manager only supports a port probe.", form.elements.port);
+        else
+          validation("Provide a local path, user service or loopback TCP port.", form.elements.location);
         return;
       }
       const existing = v.scope === "existing";
@@ -353,7 +387,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
         v.dest.startsWith(v.workspace + "/") ||
         v.workspace.startsWith(v.dest + "/")
       ) {
-        plan.textContent = "Choose a new Home directory separate from the OpenClaw workspace.";
+        validation("Choose a new Home directory separate from the OpenClaw workspace.", form.elements.dest);
         return;
       }
       const inspect = `${privateShell}${v.cli} import-openclaw ${v.name} --runtime ${v.runtime} --workspace ${v.workspace} --path ${v.dest}`;
@@ -396,7 +430,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
         );
     } else {
       if (v.home === v.dest && !v.transfer) {
-        plan.textContent = "Choose a different destination.";
+        validation("Choose a different destination.", form.elements.dest);
         return;
       }
       if (mode !== "restore")

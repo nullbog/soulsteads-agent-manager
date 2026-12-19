@@ -191,8 +191,20 @@ async function withFleet(run, { scale = false } = {}) {
         : route.abort(),
     );
     await page.goto(url);
-    const click = (name) =>
-      page.getByRole("button", { name, exact: true }).click();
+    const showMenu = async () => {
+      const menu = page.getByRole("button", { name: "Menu", exact: true });
+      if (await menu.isVisible() && await menu.getAttribute("aria-expanded") === "false")
+        await menu.click();
+    };
+    const showFilters = async () => {
+      const toggle = page.getByRole("button", { name: /^Filters(?: \(\d+\))?$/ });
+      if (await toggle.isVisible() && await toggle.getAttribute("aria-expanded") === "false")
+        await toggle.click();
+    };
+    const click = async (name) => {
+      if (await page.locator("#navigation").getByText(name, { exact: true }).count()) await showMenu();
+      await page.getByRole("button", { name, exact: true }).click();
+    };
     await page.getByLabel("Access key").fill(key);
     await click("Sign in");
     await page
@@ -237,6 +249,8 @@ async function withFleet(run, { scale = false } = {}) {
     await run({
       page,
       click,
+      showMenu,
+      showFilters,
       content,
       heading,
       card,
@@ -275,7 +289,8 @@ test(
   { timeout: 30000 },
   async () => {
     await withFleet(
-      async ({ page, click, content, heading, card, noOverflow }) => {
+      async ({ page, click, showMenu, showFilters, content, heading, card, noOverflow }) => {
+        await showMenu();
         assert.equal(
           await page
             .getByRole("button", { name: "OpenClaw", exact: true })
@@ -344,6 +359,7 @@ test(
         assert.equal(await heading("atlas").count(), 1);
         assert.equal(await heading("shared-openclaw").count(), 1);
         await page.getByLabel("Search inventory").fill("");
+        await showFilters();
         await page.getByLabel("Machine", { exact: true }).selectOption("west");
         assert.equal(await heading("atlas").count(), 0);
         assert.equal(await heading("west-root").count(), 1);
@@ -351,6 +367,7 @@ test(
         await noOverflow();
         await page.getByLabel("Machine", { exact: true }).selectOption("");
         await click("Hermes");
+        await content.getByText("How Manager links services", { exact: true }).press("Enter");
         assert.match(
           await content.innerText(),
           /Only Hermes services \(kind="hermes"\) can link to profiles/,
@@ -379,6 +396,7 @@ test(
       async ({
         page,
         click,
+        showFilters,
         content,
         heading,
         card,
@@ -390,6 +408,7 @@ test(
         const product = page.getByLabel("Product", { exact: true });
         const query = page.getByLabel("Search inventory");
         await click("Agents");
+        await showFilters();
         await machine.selectOption("east");
         await product.selectOption("openclaw");
         await query.fill("atlas");
@@ -513,6 +532,7 @@ test(
         );
         await inspect.click();
         await click("Services");
+        await showFilters();
         assert(await machine.isVisible());
         await click("Agents");
         assert.equal(
@@ -530,7 +550,7 @@ test(
   "Inventory triage pages across reporting hosts and keeps approved routes across Back and reload",
   { timeout: 30000 },
   async () => {
-    await withFleet(async ({ page, click, content, heading, noOverflow, signIn, read }) => {
+    await withFleet(async ({ page, click, showFilters, content, heading, noOverflow, signIn, read }) => {
       await page.setViewportSize({ width: 320, height: 740 });
       await content.getByText("1–36 of 87", { exact: true }).waitFor();
       assert.equal(await content.locator(".card").count(), 36);
@@ -538,6 +558,7 @@ test(
       await content.getByText("37–72 of 87", { exact: true }).waitFor();
       assert.equal(await content.locator(".card").count(), 36);
       await noOverflow();
+      await showFilters();
       const group = page.getByRole("combobox", { name: "Group" });
       const query = page.getByRole("searchbox");
       await group.selectOption("production");
@@ -547,6 +568,7 @@ test(
       assert.match(await content.innerText(), /Resource and service states unknown/);
       assert.doesNotMatch(page.url(), /offline|production|east/);
       await page.goBack();
+      await showFilters();
       assert.equal(await group.inputValue(), "production");
       assert.equal(await page.getByRole("combobox", { name: "Inventory findings" }).inputValue(), "offline");
       await click("Clear filters");
@@ -637,7 +659,7 @@ test(
   "Native recovery stays usable while inventory is pending and service status does not authorize a job",
   { timeout: 30000 },
   async () => {
-    await withFleet(async ({ page, click, content, card, read }) => {
+    await withFleet(async ({ page, click, showFilters, content, card, read }) => {
       const observations = await read("fleet");
       const east = observations.find((m) => m.id === "east");
       const unit = east.resources.find((r) => r.id === "shared-openclaw");
@@ -670,6 +692,7 @@ test(
         assert(await page.getByRole("button", { name: "Open Atlas Chat", exact: true }).isVisible());
         assert(await page.getByText("Updating inventory…", { exact: true }).isVisible());
         await click("Activity");
+        await showFilters();
         await page.getByRole("combobox", { name: "Outcome" }).selectOption("unknown");
         await content.getByText("Inspect the current target and owning application before retrying.", { exact: true }).waitFor();
         assert.match(page.url(), /view=activity.*outcome=unknown/);
@@ -706,7 +729,7 @@ test(
   "Agent inventory naming reaches navigation, search, and setup",
   { timeout: 15000 },
   async () => {
-    await withFleet(async ({ page, click }) => {
+    await withFleet(async ({ page, click, showMenu }) => {
       const oldTerm = /\bfleet\b/gi;
       const check = async () => {
         const visible = await page.locator("body").innerText();
@@ -716,6 +739,7 @@ test(
         );
         assert.doesNotMatch(labels, oldTerm);
       };
+      await showMenu();
       assert(await page.getByRole("navigation", { name: "Agent inventory" }).isVisible());
       assert(await page.getByRole("searchbox", { name: "Search inventory" }).isVisible());
       for (const view of ["Overview", "Hermes", "OpenClaw", "Agents", "Machines", "Services", "Applications", "Activity", "Setup"]) {

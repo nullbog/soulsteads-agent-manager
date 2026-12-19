@@ -229,6 +229,15 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
             }),
         )
         .route(
+            "/mark.svg",
+            get(|| async {
+                (
+                    [("content-type", "image/svg+xml")],
+                    include_str!("../web/mark.svg"),
+                )
+            }),
+        )
+        .route(
             "/api/apps",
             get(|State(app): State<App>| async move { Json(json!(app.fleet.app)) }),
         )

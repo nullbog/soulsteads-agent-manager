@@ -106,8 +106,8 @@ embed=true
     const button = (name) => page.getByRole("button", { name, exact: true });
     assert.equal((await page.goto(url)).status(), 200);
     assert.equal(
-      await page.locator("#signin .mark svg").count(),
-      1,
+      await page.locator("#signin .mark").evaluate((image) => image.naturalWidth),
+      32,
       "Manager inventory mark",
     );
     assert.equal(
@@ -140,7 +140,7 @@ embed=true
     await button("Confirm check").click();
     await page.getByText(/Native command exited zero/).waitFor();
     await button("Activity").click();
-    await page.getByText("Passed", { exact: true }).first().waitFor();
+    await page.locator("#content").getByText("Passed", { exact: true }).first().waitFor();
     await button("Setup").click();
     const task = page.getByRole("combobox", { name: "Task", exact: true });
     const plan = page.locator("#plan");
@@ -230,6 +230,8 @@ embed=true
         "Activity",
         "Setup",
       ]) {
+        const menu = button("Menu");
+        if (await menu.isVisible()) await menu.click();
         await button(tab).click();
         assert(
           await page.evaluate(

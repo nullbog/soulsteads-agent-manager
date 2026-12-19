@@ -52,6 +52,12 @@ async function main() {
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("request", (r) => { if (r.method() === "POST") writes.push(r.url()); });
     const button = (name) => page.getByRole("button", { name, exact: true });
+    async function openHermes() {
+      const menu = button("Menu");
+      if (await menu.isVisible() && await menu.getAttribute("aria-expanded") === "false")
+        await menu.press("Enter");
+      await button("Hermes").press("Enter");
+    }
     const panel = page.getByRole("region", { name: "Hermes profile discovery" });
     const machine = page.getByRole("combobox", { name: "Machine", exact: true });
     const choose = () => panel.getByRole("combobox", { name: "Discovered profile", exact: true });
@@ -68,7 +74,7 @@ async function main() {
     }
     await page.goto(origin);
     await signIn();
-    await button("Hermes").press("Enter");
+    await openHermes();
     await machine.selectOption(remote);
     await panel.getByText("This machine has no approved discovery roots.", { exact: false }).waitFor();
     assert(await button("Add profile manually").isVisible());
@@ -100,7 +106,7 @@ async function main() {
     const stagedCommand = await blocks().last().innerText();
     assert.match(stagedCommand, /check-policy fixture-remote.*\.staged/);
     assert.match(stageAndActivate(await blocks().first().innerText(), stagedCommand), /Policy valid/);
-    await button("Hermes").press("Enter");
+    await openHermes();
     await machine.selectOption(remote);
     await refresh();
     await page.locator("#content").getByText("Explicit SSH Label", { exact: true }).waitFor();
@@ -245,7 +251,7 @@ async function main() {
     assert.equal(fs.readFileSync(policy(remote), "utf8"), active);
     fs.renameSync(policy(remote) + ".staged", policy(remote));
     assert((await inventory()).resources.some((r) => r.id === "manual-legacy"));
-    await button("Hermes").press("Enter");
+    await openHermes();
     await machine.selectOption(remote);
     fs.unlinkSync(file("legacy"));
     fs.writeFileSync(policy(remote), newPolicy);
