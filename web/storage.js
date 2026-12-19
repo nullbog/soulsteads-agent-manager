@@ -108,6 +108,7 @@ function storageView(panel, request, openSetup, updateScope) {
   const nodes = new Map();
   const cards = new Map();
   const failures = new Set();
+  const vaultBlocked = new Set();
   let session = 0;
   let visible = false;
   let initialized = false;
@@ -200,9 +201,14 @@ function storageView(panel, request, openSetup, updateScope) {
           if (stamp !== session) return;
           nodes.set(id, row);
           failures.delete(id);
+          vaultBlocked.delete(id);
         } catch (error) {
           if (stamp !== session) return;
-          failures.add(id);
+          if (error.vaultBlocked) vaultBlocked.add(id);
+          else {
+            vaultBlocked.delete(id);
+            failures.add(id);
+          }
         }
         pending--;
         draw();
@@ -418,13 +424,14 @@ function storageView(panel, request, openSetup, updateScope) {
     refresh.textContent = checking ? "Checking…" : "Check storage";
     filters.hidden = !initialized;
     const previous = Math.max(0, ...rows.map((row) => row.checked_at ?? 0));
-    const statusKey = JSON.stringify([loading, checking, totalChecks, pending, previous, checkFinished]);
+    const skipped = rows.filter(row => vaultBlocked.has(row.id)).length;
+    const statusKey = JSON.stringify([loading, checking, totalChecks, pending, previous, checkFinished, skipped]);
     if (statusKey !== lastStatus) {
       lastStatus = statusKey;
       status.replaceChildren(...(
         loading ? ["Loading storage…"] :
         checking ? [`Checking storage · ${totalChecks - pending} of ${totalChecks} machines`] :
-        previous ? ["Last checked ", date(previous), checkFinished ? " · Check complete" : ""] :
+        previous ? ["Last checked ", date(previous), checkFinished ? skipped ? " · Some checks skipped" : " · Check complete" : ""] :
         ["No storage checks yet"]
       ));
     }
@@ -441,11 +448,13 @@ function storageView(panel, request, openSetup, updateScope) {
       ...[[reads, "Current readings"], [alerts, "Need attention"], [interrupted, "Machines unavailable"]]
         .map(([count, label]) => container("div", "disk-total", el("strong", count), el("small", label))));
     metrics.hidden = !allVolumes.length && !interrupted;
-    scopeNotice.hidden = !unavailable && !interrupted;
+    scopeNotice.hidden = !unavailable && !interrupted && !skipped;
     const warning = unavailable
       ? "Storage records are unavailable. Check again to retry."
-      : interrupted ? `Storage unavailable on ${interrupted} ${interrupted === 1 ? "machine" : "machines"}. Check the connection or helper version.`
-        : "";
+      : [
+        interrupted ? `Storage unavailable on ${interrupted} ${interrupted === 1 ? "machine" : "machines"}. Check the connection or helper version.` : "",
+        skipped ? `Vault access is required to check ${skipped} ${skipped === 1 ? "machine" : "machines"}. Review the unlock and SSH bindings in Vault.` : "",
+      ].filter(Boolean).join(" ");
     if (scopeNotice.textContent !== warning) scopeNotice.textContent = warning;
     const term = search.value.toLowerCase().trim();
     const noVolumes = rows.filter((row) => !row.volumes.length && row.checked_at
@@ -544,6 +553,7 @@ function storageView(panel, request, openSetup, updateScope) {
       nodes.clear();
       cards.clear();
       failures.clear();
+      vaultBlocked.clear();
       for (const target of [results, group, machine, status, totals, scopeNotice, unreported]) target.replaceChildren();
       selectedGroup = selectedMachine = search.value = "";
       sort.value = "pressure";

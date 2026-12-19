@@ -97,6 +97,18 @@ impl Journal {
         ensure!(updated? == 1, "missing receipt");
         Ok(())
     }
+
+    pub fn cancel_before_dispatch(&self, ticket: Uuid) -> Result<()> {
+        let updated = self.db.execute(
+            "DELETE FROM activity WHERE ticket=? AND outcome='pending'",
+            [ticket.to_string()],
+        );
+        if !matches!(&updated, Ok(1)) {
+            self.failed_tickets.borrow_mut().insert(ticket);
+        }
+        ensure!(updated? == 1, "missing pending receipt");
+        Ok(())
+    }
     fn reconcile_failed(&self) -> Result<()> {
         let mut failed = self.failed_tickets.borrow_mut();
         if failed.is_empty() {
@@ -125,6 +137,32 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_before_dispatch_removes_only_the_new_pending_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path()).unwrap();
+        let pending = Uuid::from_u128(11);
+        let confirmed = Uuid::from_u128(12);
+        let revision = "a".repeat(64);
+        assert!(
+            journal
+                .begin_install("pending", &revision, pending)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .begin_install("confirmed", &revision, confirmed)
+                .unwrap()
+        );
+        journal.verify_install("confirmed", confirmed).unwrap();
+        journal.cancel_before_dispatch(pending).unwrap();
+        assert!(journal.cancel_before_dispatch(confirmed).is_err());
+        let retained = journal.history().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0]["ticket"], confirmed.to_string());
+        assert_eq!(retained[0]["outcome"], "verified");
+    }
 
     #[test]
     fn install_unknown_requires_exact_owner_readback_and_no_replay() {

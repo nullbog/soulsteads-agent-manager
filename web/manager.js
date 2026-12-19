@@ -15,7 +15,7 @@
   const navSections = {
     "Inventory": ["Overview", "Agents", "Machines", "Storage", "Services", "Applications"],
     "Runtimes": ["Hermes", "OpenClaw"],
-    "Operations": ["Activity", "Setup"],
+    "Operations": ["Activity", "Vault", "Setup"],
   };
   const tabs = Object.values(navSections).flat();
   const views = tabs.map((name) => name.toLowerCase());
@@ -62,7 +62,7 @@
   let pageNumber = 1;
   const routeMemory = new Map();
   const absentBindings = new Set();
-  const sources = { fleet: "agent inventory", apps: "application bindings", history: "activity receipts" };
+  const sources = { fleet: "Agent inventory", apps: "application bindings", history: "activity receipts" };
   const loading = new Set();
   let discovery = null;
   let inspectedHermes = null;
@@ -92,6 +92,14 @@
   const badge = (label, tone = "") => el("span", label, "badge " + tone);
   const text = (x) => el("p", x);
   const number = new Intl.NumberFormat();
+  let vaultSession = "";
+  let vaultDeadline = 0;
+  let vaultTimer = 0;
+  let vaultPage = 0;
+  const vault = window.ManagerVault?.create($("view-vault"), {
+    api: requestVault,
+    refreshFleet: refreshVaultInventory,
+  });
   let storageSelection = null;
   const storage = storageView($("storage"), async (route, body) => {
     const current = session;
@@ -168,7 +176,7 @@
     const url = new URL("/", location.origin);
     if (tab !== "Overview") url.searchParams.set("view", views[tabs.indexOf(tab)]);
     for (const [id, values, visible] of [
-      ["product", names, !runtimeViews[tab] && !["Machines", "Storage", "Activity", "Setup"].includes(tab)],
+      ["product", names, !runtimeViews[tab] && !["Machines", "Storage", "Activity", "Vault", "Setup"].includes(tab)],
       ["finding", findings, tab === "Overview"],
     ]) {
       const value = $(id).value;
@@ -220,6 +228,10 @@
     $(id)?.focus();
   }
   function logout(message = "") {
+    lockVaultSession(key, activeVaultSession());
+    setVaultSession("");
+    vault?.clear();
+    $("view-vault").hidden = true;
     session++;
     key = "";
     busy = false;
@@ -275,6 +287,7 @@
     $("signin").querySelector("button").disabled = false;
   }
   async function api(path, body) {
+    const token = activeVaultSession();
     const res = await fetch("/api/" + path, {
       method: body ? "POST" : "GET",
       cache: "no-store",
@@ -283,11 +296,98 @@
       headers: {
         Authorization: `Bearer ${key}`,
         "Content-Type": "application/json",
+        ...(token ? { "X-Manager-Vault-Session": token } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!res.ok) throw new Error(String(res.status));
+    if (token && token === vaultSession && res.headers.get("X-Manager-Vault-Session-Status") === "ended") {
+      setVaultSession("");
+      if (path !== "vault") void refreshVaultInventory();
+    }
+    if (!res.ok) {
+      const error = new Error(String(res.status));
+      error.vaultBlocked = res.headers.get("X-Manager-Vault-SSH") === "unavailable";
+      throw error;
+    }
     return res.json();
+  }
+  function setVaultSession(token, deadline = 0) {
+    clearTimeout(vaultTimer);
+    vaultSession = token;
+    vaultDeadline = deadline;
+    if (token) {
+      vaultTimer = setTimeout(() => {
+        if (token !== vaultSession) return;
+        if (activeVaultSession()) {
+          setVaultSession(token, deadline);
+          return;
+        }
+        if (tab !== "Vault") void refreshVaultInventory();
+      }, Math.max(0, Math.ceil(deadline - performance.now())));
+    }
+  }
+  function activeVaultSession() {
+    if (vaultSession && performance.now() >= vaultDeadline) setVaultSession("");
+    return vaultSession;
+  }
+  function lockVaultSession(bearer, token) {
+    if (!bearer || !token) return;
+    void fetch("/api/vault", {
+      method: "POST", cache: "no-store", redirect: "error", credentials: "omit", keepalive: true,
+      headers: {
+        Authorization: `Bearer ${bearer}`, "Content-Type": "application/json",
+        "X-Manager-Vault-Session": token,
+      },
+      body: '{"op":"lock"}',
+    }).catch(() => {});
+  }
+  async function requestVault(body) {
+    const current = session;
+    const page = vaultPage;
+    const original = activeVaultSession();
+    const bearer = key;
+    const started = performance.now();
+    try {
+      const data = await api("vault", body);
+      if (current !== session || page !== vaultPage) {
+        if (data.session) lockVaultSession(bearer, data.session);
+        throw new Error("401");
+      }
+      const expires = data.expires_in_seconds;
+      const deadline = Number.isFinite(expires) ? started + Math.max(0, Math.min(900, expires)) * 1000 : started;
+      if (data.session) {
+        setVaultSession(data.session, deadline);
+        delete data.session;
+      } else if (data.status === "unlocked" && original && original === vaultSession) {
+        setVaultSession(original, Math.min(deadline, vaultDeadline));
+      } else if (data.status !== "unlocked" && original === vaultSession) {
+        setVaultSession("");
+      }
+      return data;
+    } catch (error) {
+      if (current === session && page === vaultPage && error.message === "401") logout("Access key not accepted.");
+      if (current === session && page === vaultPage && error.message === "423" && original === vaultSession) setVaultSession("");
+      throw error;
+    }
+  }
+  async function refreshVaultInventory() {
+    const current = session;
+    const token = activeVaultSession();
+    const started = Date.now();
+    if (!key) return;
+    try {
+      const data = await api("fleet");
+      if (session !== current || token !== vaultSession) return;
+      absorbSource("fleet", data, started);
+      publishRefresh("");
+    } catch (error) {
+      if (session !== current || token !== vaultSession) return;
+      if (error.message === "401") logout("Access key not accepted.");
+      else {
+        absorbSource("fleet", null, started);
+        publishRefresh("");
+      }
+    }
   }
   function lock(value) {
     busy = value;
@@ -298,6 +398,7 @@
   async function refresh(message = "") {
     if (busy || !key) return;
     const current = session;
+    const vaultToken = activeVaultSession();
     const started = Date.now();
     const endpoints = Object.keys(sources);
     for (const name of endpoints) loading.add(name);
@@ -311,14 +412,14 @@
       let entering = false;
       try {
         const data = await api(name);
-        if (session !== current) return;
+        if (session !== current || (name === "fleet" && vaultSession !== vaultToken)) return;
         entering = $("shell").hidden;
         absorbSource(name, data, started);
         $("login").hidden = true;
         $("shell").hidden = false;
         $("problem").textContent = "";
       } catch (error) {
-        if (session !== current) return;
+        if (session !== current || (name === "fleet" && vaultSession !== vaultToken)) return;
         if (error.message === "401") {
           logout("Access key not accepted.");
           return;
@@ -1372,6 +1473,8 @@
         }));
     } else {
       out.append(box("warning", text("Inventory unavailable. Resource and service states unknown.")));
+      if (m?.vault_ssh) out.append(box("card", text("This machine uses vault-backed SSH. Check the current unlock and binding."),
+        btn("Open Vault", () => { navigate("Vault"); focusContent(); }, "inspect")));
       if (policyDraft)
         out.append(text("The registration draft is kept for this target. Refresh to check its current policy before continuing."));
     }
@@ -1569,12 +1672,17 @@
     $("finding").hidden = tab !== "Overview";
     $("outcome").hidden = tab !== "Activity";
     $("group").disabled = !available.fleet;
-    $("filters").hidden = tab === "Setup" || !!agentInspection || !!machineInspection;
-    $("tools").hidden = tab === "Setup" || tab === "Storage";
-    $("notice").hidden = tab === "Storage";
-    out.hidden = tab === "Storage";
+    $("filters").hidden = ["Setup", "Vault"].includes(tab) || !!agentInspection || !!machineInspection;
+    $("tools").hidden = ["Setup", "Storage", "Vault"].includes(tab);
+    $("time").hidden = tab === "Vault";
+    $("notice").hidden = tab === "Storage" || tab === "Vault";
+    out.hidden = tab === "Storage" || tab === "Vault";
     updateFilters();
     syncDiscovery(host);
+    if (tab !== "Vault" && !$("view-vault").hidden) {
+      vault?.leave();
+      $("view-vault").hidden = true;
+    }
     if (tab === "Storage") {
       $("filters").hidden = true;
       const selection = storageSelection;
@@ -1583,6 +1691,14 @@
       return;
     }
     storage.hide();
+    if (tab === "Vault") {
+      $("scope").textContent = "Credentials";
+      if ($("view-vault").hidden) {
+        $("view-vault").hidden = false;
+        vault?.show();
+      }
+      return;
+    }
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
       refreshSetup = setupGuide(out, names, setupDefaults, checkHermesHelper, viewMessagingServices, setupSkillstore);
@@ -1787,7 +1903,7 @@
       const matches = machines.filter((m) => match(m.id, m.group, m.transport));
       paginate(matches, (page) => grid(page.map((m) =>
         box("card inventory-row",
-          box("item-identity", el("h3", m.id), el("small", [m.group, m.transport.toUpperCase()].filter(Boolean).join(" · "))),
+          box("item-identity", el("h3", m.id), el("small", [m.group, m.vault_ssh ? "Vault-backed SSH" : m.transport.toUpperCase()].filter(Boolean).join(" · "))),
           box("item-kind", badge(m.online ? "Reporting" : "Unavailable", m.online ? "good" : "warn")),
           box("item-observations", el("small", m.online ? `${number.format(m.resources.length)} resources` : "No inventory")),
           box("row controls", inspectMachineButton(m.id)),
@@ -1895,6 +2011,7 @@
     Hermes: "M3 5h7l3 4h8v10H3zM8 14h8",
     OpenClaw: "M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10",
     Activity: "M7 3h13v18H7zM4 6v12M10 8h7M10 12h7M10 16h5",
+    Vault: "M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM8 10V7a4 4 0 1 1 8 0v3M12 14v3",
     Setup: "M9 4h6v3h4v13H5V7h4zM9 7h6M9 12h6M9 16h6",
   };
   for (const [label, routes] of Object.entries(navSections)) {
@@ -1948,7 +2065,7 @@
   };
   $("skip").onclick = (event) => {
     event.preventDefault();
-    focusContent(tab === "Storage" ? "storage" : "content");
+    focusContent(tab === "Storage" ? "storage" : tab === "Vault" ? "view-vault" : "content");
   };
   $("manualHermes").onclick = () => manualHermes($("machine").value);
   window.addEventListener("popstate", (event) => {
@@ -1976,7 +2093,20 @@
     const updated = formatReadTime();
     if ($("time").textContent !== updated) $("time").textContent = updated;
   }, 5000);
-  $("refresh").onclick = () => refresh();
+  $("refresh").onclick = () => tab === "Vault" ? vault?.refresh() : refresh();
+  window.addEventListener("pagehide", () => {
+    vaultPage++;
+    lockVaultSession(key, activeVaultSession());
+    setVaultSession("");
+    vault?.clear();
+    $("view-vault").hidden = true;
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && !$("shell").hidden) {
+      render();
+      void refreshVaultInventory();
+    }
+  });
   $("logout").onclick = () => logout();
   $("key").oninput = () => {
     $("key").removeAttribute("aria-invalid");

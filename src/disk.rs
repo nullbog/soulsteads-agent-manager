@@ -598,6 +598,7 @@ mod tests {
                 local: Some(root.path().join("policy")),
                 ssh: None,
                 group: "lab".into(),
+                vault_ssh: None,
             }],
             app: Vec::new(),
         };

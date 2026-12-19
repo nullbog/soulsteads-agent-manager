@@ -5,10 +5,11 @@ use crate::{
         Operation as InstallOperation, Outcome as InstallOutcome, Reply as InstallReply,
     },
     transport::{Fleet, valid_revision},
+    vault::{self, SshRefusal, Vault},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Request, State},
     http::StatusCode as Code,
     middleware::{self, Next},
@@ -33,6 +34,18 @@ struct Manager {
     storage: std::sync::Mutex<StorageStore>,
     storage_checks: Semaphore,
     storage_nodes: Vec<Semaphore>,
+    vault: Vault,
+    #[cfg(feature = "vault")]
+    vault_edits: Arc<Semaphore>,
+}
+
+#[derive(Clone, Copy)]
+struct VaultSession(Option<uuid::Uuid>);
+
+impl Manager {
+    fn access(&self, session: VaultSession) -> vault::Access<'_> {
+        vault::Access::new(&self.vault, session.0)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -44,23 +57,26 @@ struct InstallConfirmation {
 
 async fn install_status(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path(node): axum::extract::Path<String>,
 ) -> Result<Json<InstallReply>, Code> {
-    read_install(&app, &node, InstallOperation::Status).await
+    read_install(&app, session, &node, InstallOperation::Status).await
 }
 
 async fn install_preview(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path(node): axum::extract::Path<String>,
 ) -> Result<Json<InstallReply>, Code> {
-    read_install(&app, &node, InstallOperation::Preview).await
+    read_install(&app, session, &node, InstallOperation::Preview).await
 }
 
 async fn install_readback(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path((node, ticket)): axum::extract::Path<(String, uuid::Uuid)>,
 ) -> Result<Json<InstallReply>, Code> {
-    let reply = read_install(&app, &node, InstallOperation::Readback { ticket }).await?;
+    let reply = read_install(&app, session, &node, InstallOperation::Readback { ticket }).await?;
     if reply.outcome == InstallOutcome::Verified {
         app.journal
             .lock()
@@ -89,6 +105,7 @@ async fn install_latest(
 
 async fn read_install(
     app: &App,
+    session: VaultSession,
     node: &str,
     request: InstallOperation,
 ) -> Result<Json<InstallReply>, Code> {
@@ -103,14 +120,15 @@ async fn read_install(
         .try_acquire()
         .map_err(|_| Code::TOO_MANY_REQUESTS)?;
     machine
-        .skillstore_install(&app.root, request)
+        .skillstore_install(&app.root, app.access(session), request)
         .await
         .map(Json)
-        .map_err(|_| Code::SERVICE_UNAVAILABLE)
+        .map_err(node_error)
 }
 
 async fn install_confirm(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path(node): axum::extract::Path<String>,
     Json(i): Json<InstallConfirmation>,
 ) -> Result<Json<InstallReply>, Code> {
@@ -129,14 +147,17 @@ async fn install_confirm(
         .try_acquire_owned()
         .map_err(|_| Code::TOO_MANY_REQUESTS)?;
     let preview = app.fleet.machine[index]
-        .skillstore_install(&app.root, InstallOperation::Preview)
+        .skillstore_install(&app.root, app.access(session), InstallOperation::Preview)
         .await
-        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        .map_err(node_error)?;
     if preview.outcome != InstallOutcome::Ready
         || preview.revision.as_deref() != Some(i.revision.as_str())
     {
         return Err(Code::CONFLICT);
     }
+    app.fleet.machine[index]
+        .admit_effect(app.access(session))
+        .map_err(vault_ssh_error)?;
     if !app
         .journal
         .lock()
@@ -152,6 +173,7 @@ async fn install_confirm(
         let result = app.fleet.machine[index]
             .skillstore_install(
                 &app.root,
+                app.access(session),
                 InstallOperation::Confirm {
                     revision: i.revision,
                     ticket: i.ticket,
@@ -168,42 +190,62 @@ async fn install_confirm(
             });
         let outcome = match &result {
             Ok(reply) => serde_json::to_value(&reply.outcome).map_err(storage_error)?,
-            Err(_) => json!("unknown"),
+            Err(error) => {
+                discard_undispatched(&app, i.ticket, error)?;
+                json!("unknown")
+            }
         };
         app.journal
             .lock()
             .map_err(storage_error)?
             .finish(i.ticket, &outcome)
             .map_err(storage_error)?;
-        result.map(Json).map_err(|_| Code::SERVICE_UNAVAILABLE)
+        result.map(Json).map_err(node_error)
     })
     .await
     .map_err(storage_error)?
 }
 type App = Arc<Manager>;
-async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
+async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
-    if h.get("host").is_none_or(|v| v != app.host.as_str())
-        || h.get("origin")
-            .is_some_and(|v| v != format!("http://{}", app.host).as_str())
+    let origin = format!("http://{}", app.host);
+    let same_origin = h.get("origin").is_some_and(|v| v == origin.as_str());
+    let vault_write = req.uri().path() == "/api/vault" && req.method() == axum::http::Method::POST;
+    let mut session = None;
+    let mut res = if h.get("host").is_none_or(|v| v != app.host.as_str())
+        || ((h.contains_key("origin") || vault_write) && !same_origin)
     {
-        return Code::FORBIDDEN.into_response();
-    }
-    if req.uri().path().starts_with("/api/")
+        Code::FORBIDDEN.into_response()
+    } else if req.uri().path().starts_with("/api/")
         && h.get("authorization")
             .is_none_or(|v| !bool::from(app.auth.as_bytes().ct_eq(v.as_bytes())))
     {
-        return Code::UNAUTHORIZED.into_response();
-    }
-    let mut res = next.run(req).await;
+        Code::UNAUTHORIZED.into_response()
+    } else {
+        session = h
+            .get(vault::SESSION_HEADER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|text| uuid::Uuid::parse_str(text).ok());
+        req.extensions_mut().insert(VaultSession(session));
+        next.run(req).await
+    };
     let headers = res.headers_mut();
+    if session.is_some_and(|token| !app.vault.session_active(token)) {
+        headers.insert(
+            vault::SESSION_STATUS_HEADER,
+            axum::http::HeaderValue::from_static("ended"),
+        );
+    }
     headers.insert("cache-control", "no-store".parse().unwrap());
     headers.insert("referrer-policy", "no-referrer".parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
     headers.insert("content-security-policy","default-src 'self'; frame-src https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
     res
 }
-async fn inventory(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
+async fn inventory(
+    State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
+) -> Result<Json<Vec<Value>>, Code> {
     let _permit = app
         .readers
         .try_acquire()
@@ -214,14 +256,21 @@ async fn inventory(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
         tasks.spawn(async move {
             let m = &app.fleet.machine[i];
             let reply = m
-                .call(&app.root, NodeRequest::Inventory { node: m.id.clone() })
+                .call(
+                    &app.root,
+                    app.access(session),
+                    NodeRequest::Inventory { node: m.id.clone() },
+                )
                 .await;
-            let report = json!({
+            let mut report = json!({
                 "id":m.id, "group":m.group,
                 "transport":if m.ssh.is_some(){"ssh"}else{"local"},
                 "online":reply.is_ok(),
                 "resources":reply.map(|r|r.resources).unwrap_or_default()
             });
+            if m.vault_ssh.is_some() {
+                report["vault_ssh"] = json!(true);
+            }
             (i, report)
         });
     }
@@ -249,29 +298,50 @@ struct StorageCheck {}
 
 async fn storage_check(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path(node): axum::extract::Path<String>,
     Json(StorageCheck {}): Json<StorageCheck>,
-) -> Result<Json<MachineReport>, Code> {
+) -> Result<Json<MachineReport>, Response> {
     let (index, machine) = app
         .fleet
         .machine
         .iter()
         .enumerate()
         .find(|(_, machine)| machine.id == node)
-        .ok_or(Code::NOT_FOUND)?;
+        .ok_or_else(|| Code::NOT_FOUND.into_response())?;
+    let access = app.access(session);
+    machine.admit_effect(access).map_err(storage_vault_denial)?;
     let _machine = app.storage_nodes[index]
         .try_acquire()
-        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+        .map_err(|_| Code::TOO_MANY_REQUESTS.into_response())?;
     let _permit = app
         .storage_checks
         .try_acquire()
-        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
-    let reply = machine.storage(&app.root).await.ok();
-    let mut store = app.storage.lock().map_err(storage_error)?;
+        .map_err(|_| Code::TOO_MANY_REQUESTS.into_response())?;
+    let reply = match machine.storage(&app.root, access).await {
+        Ok(reply) => Some(reply),
+        Err(error) => {
+            if let Some(refusal) = error.downcast_ref::<SshRefusal>() {
+                return Err(storage_vault_denial(*refusal));
+            }
+            None
+        }
+    };
+    let unavailable = || Code::INTERNAL_SERVER_ERROR.into_response();
+    let mut store = app.storage.lock().map_err(|_| unavailable())?;
     store
         .record(&node, reply, &app.fleet)
-        .map_err(storage_error)?;
-    Ok(Json(store.report(machine).map_err(storage_error)?))
+        .map_err(|_| unavailable())?;
+    Ok(Json(store.report(machine).map_err(|_| unavailable())?))
+}
+
+fn storage_vault_denial(refusal: SshRefusal) -> Response {
+    let mut response = vault_ssh_error(refusal).into_response();
+    response.headers_mut().insert(
+        "x-manager-vault-ssh",
+        axum::http::HeaderValue::from_static("unavailable"),
+    );
+    response
 }
 
 async fn storage_history(
@@ -292,22 +362,25 @@ async fn storage_history(
 
 async fn discover_hermes(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path(node): axum::extract::Path<String>,
 ) -> Result<Json<crate::hermes::Discovery>, Code> {
-    read_hermes(&app, &node, None).await
+    read_hermes(&app, session, &node, None).await
 }
 async fn review_hermes(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     axum::extract::Path((node, root, profile)): axum::extract::Path<(String, String, String)>,
 ) -> Result<Json<crate::hermes::Discovery>, Code> {
     let review = crate::hermes::Review { root, profile };
     if !review.is_valid() {
         return Err(Code::BAD_REQUEST);
     }
-    read_hermes(&app, &node, Some(review)).await
+    read_hermes(&app, session, &node, Some(review)).await
 }
 async fn read_hermes(
     app: &App,
+    session: VaultSession,
     node: &str,
     review: Option<crate::hermes::Review>,
 ) -> Result<Json<crate::hermes::Discovery>, Code> {
@@ -322,10 +395,10 @@ async fn read_hermes(
         .try_acquire()
         .map_err(|_| Code::TOO_MANY_REQUESTS)?;
     machine
-        .discover_hermes(&app.root, review)
+        .discover_hermes(&app.root, app.access(session), review)
         .await
         .map(Json)
-        .map_err(|_| Code::SERVICE_UNAVAILABLE)
+        .map_err(node_error)
 }
 fn configuration(root: PathBuf) -> Result<(PathBuf, String, Fleet)> {
     let root = root.canonicalize()?;
@@ -407,6 +480,9 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         storage: std::sync::Mutex::new(StorageStore::new(&root)),
         storage_checks: Semaphore::new(8),
         storage_nodes: fleet.machine.iter().map(|_| Semaphore::new(1)).collect(),
+        vault: Vault::new(&root),
+        #[cfg(feature = "vault")]
+        vault_edits: Arc::new(Semaphore::new(1)),
         root,
         fleet,
         host: host.to_owned(),
@@ -415,6 +491,21 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         discovery_readers: Semaphore::new(2),
         install_readers: Arc::new(Semaphore::new(2)),
     });
+    #[cfg(feature = "vault")]
+    {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                timer.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                app.vault.expire();
+            }
+        });
+    }
+    let vault_api = Router::new()
+        .route("/api/vault", get(vault_status).post(vault_edit))
+        .layer(DefaultBodyLimit::max(100 * 1024));
     let router = Router::new()
         .route(
             "/",
@@ -466,6 +557,24 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
             }),
         )
         .route(
+            "/vault.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../web/vault.js"),
+                )
+            }),
+        )
+        .route(
+            "/vault.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css; charset=utf-8")],
+                    include_str!("../web/vault.css"),
+                )
+            }),
+        )
+        .route(
             "/mark.svg",
             get(|| async {
                 (
@@ -499,6 +608,7 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         )
         .route("/api/act", axum::routing::post(act))
         .route("/api/history", get(history))
+        .merge(vault_api)
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(app.clone(), gate))
         .with_state(app);
@@ -506,8 +616,104 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
     axum::serve(listener, router).await?;
     Ok(())
 }
+
+#[cfg(feature = "vault")]
+fn vault_error(error: vault::Error) -> Code {
+    match error {
+        vault::Error::Invalid => Code::BAD_REQUEST,
+        vault::Error::Rejected => Code::UNPROCESSABLE_ENTITY,
+        vault::Error::Conflict => Code::CONFLICT,
+        vault::Error::Missing => Code::NOT_FOUND,
+        vault::Error::Locked => Code::LOCKED,
+        vault::Error::Fault => Code::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn vault_status(
+    State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
+) -> Result<Json<vault::Snapshot>, Code> {
+    #[cfg(feature = "vault")]
+    return app
+        .vault
+        .snapshot(session.0, &app.fleet)
+        .map(Json)
+        .map_err(vault_error);
+    #[cfg(not(feature = "vault"))]
+    Ok(Json(app.vault.snapshot(session.0, &app.fleet)))
+}
+
+#[cfg(feature = "vault")]
+async fn vault_edit(
+    State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
+    request: Result<Json<vault::Command>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<vault::Snapshot>, Code> {
+    let Json(request) = request.map_err(|rejection| rejection.status())?;
+    if matches!(request, vault::Command::Lock {}) {
+        return app
+            .vault
+            .execute(session.0, request, &app.fleet)
+            .map(Json)
+            .map_err(vault_error);
+    }
+    let permit = app
+        .vault_edits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        app.vault
+            .execute(session.0, request, &app.fleet)
+            .map(Json)
+            .map_err(vault_error)
+    })
+    .await
+    .map_err(storage_error)?
+}
+
+#[cfg(not(feature = "vault"))]
+async fn vault_edit() -> Code {
+    Code::SERVICE_UNAVAILABLE
+}
 fn storage_error<T>(_: T) -> Code {
     Code::INTERNAL_SERVER_ERROR
+}
+
+fn vault_ssh_error(refusal: SshRefusal) -> Code {
+    match refusal {
+        #[cfg(not(feature = "vault"))]
+        SshRefusal::Disabled => Code::SERVICE_UNAVAILABLE,
+        #[cfg(feature = "vault")]
+        SshRefusal::Locked | SshRefusal::Cancelled => Code::LOCKED,
+        #[cfg(feature = "vault")]
+        SshRefusal::Unapproved => Code::FORBIDDEN,
+        #[cfg(feature = "vault")]
+        SshRefusal::Unavailable => Code::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn node_error(error: anyhow::Error) -> Code {
+    error
+        .downcast::<SshRefusal>()
+        .map(vault_ssh_error)
+        .unwrap_or(Code::SERVICE_UNAVAILABLE)
+}
+
+fn discard_undispatched(app: &App, ticket: uuid::Uuid, error: &anyhow::Error) -> Result<(), Code> {
+    if let Some(refusal) = error
+        .downcast_ref::<SshRefusal>()
+        .filter(|reason| reason.before_dispatch())
+    {
+        app.journal
+            .lock()
+            .map_err(storage_error)?
+            .cancel_before_dispatch(ticket)
+            .map_err(storage_error)?;
+        return Err(vault_ssh_error(*refusal));
+    }
+    Ok(())
 }
 async fn history(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
     Ok(Json(
@@ -520,6 +726,7 @@ async fn history(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
 }
 async fn act(
     State(app): State<App>,
+    Extension(session): Extension<VaultSession>,
     Json(i): Json<crate::journal::Intent>,
 ) -> Result<Json<Value>, Code> {
     if !crate::node::valid(&i.id)
@@ -534,6 +741,9 @@ async fn act(
         .iter()
         .position(|m| m.id == i.node)
         .ok_or(Code::NOT_FOUND)?;
+    app.fleet.machine[index]
+        .admit_effect(app.access(session))
+        .map_err(vault_ssh_error)?;
     if !app
         .journal
         .lock()
@@ -549,6 +759,7 @@ async fn act(
         let result = m
             .call(
                 &app.root,
+                app.access(session),
                 NodeRequest::Act {
                     node: i.node,
                     id: i.id,
@@ -557,10 +768,13 @@ async fn act(
                 },
             )
             .await;
-        let outcome = result
-            .ok()
-            .and_then(|r| r.outcome)
-            .unwrap_or(crate::node::Outcome::Unknown);
+        let outcome = match result {
+            Ok(reply) => reply.outcome.unwrap_or(crate::node::Outcome::Unknown),
+            Err(error) => {
+                discard_undispatched(&app, i.ticket, &error)?;
+                crate::node::Outcome::Unknown
+            }
+        };
         app.journal
             .lock()
             .map_err(storage_error)?

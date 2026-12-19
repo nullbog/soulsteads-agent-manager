@@ -6,6 +6,7 @@ mod policy_edit;
 mod recovery;
 mod skillstore_install;
 mod transport;
+mod vault;
 mod web;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};

@@ -5,8 +5,11 @@ use crate::node::{
 use crate::skillstore_install::{
     Operation as InstallOperation, Outcome as InstallOutcome, Reply as InstallReply,
 };
+use crate::vault::{Access, SshRefusal};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
+#[cfg(feature = "vault")]
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -15,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, Command},
     time::timeout,
 };
 
@@ -45,6 +48,89 @@ pub struct Machine {
     pub ssh: Option<String>,
     #[serde(default)]
     pub group: String,
+    pub vault_ssh: Option<SshTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SshTarget {
+    pub host: String,
+    pub user: String,
+    pub port: u16,
+    pub host_key: String,
+}
+
+impl SshTarget {
+    fn valid(&self) -> bool {
+        let host = &self.host;
+        self.port != 0
+            && valid(&self.user)
+            && !self.user.starts_with('-')
+            && !host.is_empty()
+            && host.len() <= 253
+            && !host.starts_with('-')
+            && (host.parse::<std::net::IpAddr>().is_ok()
+                || host.split('.').all(|part| {
+                    !part.is_empty()
+                        && part.len() <= 63
+                        && part
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && part
+                            .as_bytes()
+                            .last()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                }))
+            && valid_public_key(&self.host_key)
+    }
+
+    #[cfg(feature = "vault")]
+    pub(crate) fn digest(&self, machine: &str) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(format!(
+                "{machine}\0{}\0{}\0{}\0{}",
+                self.host, self.port, self.user, self.host_key
+            ))
+        )
+    }
+
+    #[cfg(feature = "vault")]
+    pub(crate) fn host_fingerprint(&self) -> Option<String> {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        };
+        let (_, key) = self.host_key.split_once(' ')?;
+        let key = STANDARD
+            .decode(key)
+            .or_else(|_| STANDARD_NO_PAD.decode(key))
+            .ok()?;
+        Some(format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(Sha256::digest(key))
+        ))
+    }
+}
+
+pub(crate) fn valid_public_key(key: &str) -> bool {
+    let mut parts = key.split(' ');
+    let (Some(kind), Some(bytes), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    matches!(
+        kind,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+    ) && (32..=4096).contains(&bytes.len())
+        && bytes
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 impl Fleet {
     pub fn load(root: &Path) -> Result<Self> {
@@ -66,6 +152,19 @@ impl Fleet {
                 (None, Some(alias)) if valid(alias) => {}
                 _ => anyhow::bail!("set one absolute local policy or SSH alias"),
             }
+            if let Some(target) = &m.vault_ssh {
+                ensure!(
+                    m.ssh.is_some() && target.valid(),
+                    "invalid vault SSH target for {}",
+                    m.id
+                );
+                #[cfg(feature = "vault")]
+                ensure!(
+                    target.host_fingerprint().is_some(),
+                    "invalid vault SSH host key for {}",
+                    m.id
+                );
+            }
         }
         ensure!(fleet.app.len() <= 128, "too many applications");
         for app in &fleet.app {
@@ -82,9 +181,26 @@ impl Fleet {
     }
 }
 impl Machine {
+    pub(crate) fn admit_effect(&self, access: Access<'_>) -> std::result::Result<(), SshRefusal> {
+        let Some(target) = &self.vault_ssh else {
+            return Ok(());
+        };
+        #[cfg(feature = "vault")]
+        return access
+            .vault
+            .permits_ssh(access.session, &self.id, target)
+            .map_err(Into::into);
+        #[cfg(not(feature = "vault"))]
+        {
+            let _ = (access, target);
+            Err(SshRefusal::Disabled)
+        }
+    }
+
     pub async fn skillstore_install(
         &self,
         root: &Path,
+        access: Access<'_>,
         request: InstallOperation,
     ) -> Result<InstallReply> {
         let preview = matches!(request, InstallOperation::Preview);
@@ -96,6 +212,7 @@ impl Machine {
         let bytes = self
             .exchange(
                 root,
+                access,
                 Request::SkillstoreInstall {
                     node: self.id.clone(),
                     request,
@@ -120,7 +237,19 @@ impl Machine {
         );
         Ok(reply)
     }
-    async fn exchange(&self, root: &Path, req: Request, deadline: Duration) -> Result<Vec<u8>> {
+    async fn exchange(
+        &self,
+        root: &Path,
+        access: Access<'_>,
+        req: Request,
+        deadline: Duration,
+    ) -> Result<Vec<u8>> {
+        #[cfg(feature = "vault")]
+        if let Some(target) = &self.vault_ssh {
+            return crate::vault::ssh_exchange(root, access, &self.id, target, req, deadline).await;
+        }
+        #[cfg(not(feature = "vault"))]
+        self.admit_effect(access)?;
         let mut cmd = if let Some(file) = &self.local {
             let mut cmd = Command::new(std::env::current_exe()?);
             cmd.arg("node").arg(file);
@@ -144,39 +273,14 @@ impl Machine {
             ]);
             cmd
         };
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        timeout(deadline, async {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&serde_json::to_vec(&req)?)
-                .await?;
-            let mut bytes = Vec::new();
-            child
-                .stdout
-                .take()
-                .unwrap()
-                .take(524289)
-                .read_to_end(&mut bytes)
-                .await?;
-            ensure!(
-                bytes.len() <= 524288 && child.wait().await?.success(),
-                "node failed"
-            );
-            Ok(bytes)
-        })
-        .await?
+        exchange_child(spawn_exchange(&mut cmd)?, req, deadline).await
     }
 
-    pub async fn call(&self, root: &Path, req: Request) -> Result<Reply> {
+    pub async fn call(&self, root: &Path, access: Access<'_>, req: Request) -> Result<Reply> {
         let inventory = matches!(req, Request::Inventory { .. });
-        let bytes = self.exchange(root, req, rpc_timeout(inventory)).await?;
+        let bytes = self
+            .exchange(root, access, req, rpc_timeout(inventory))
+            .await?;
         let reply: Reply = serde_json::from_slice(&bytes)?;
         ensure!(
             reply.node == self.id
@@ -201,23 +305,30 @@ impl Machine {
         Ok(reply)
     }
 
-    pub async fn storage(&self, root: &Path) -> Result<crate::disk::Reply> {
+    pub async fn storage(&self, root: &Path, access: Access<'_>) -> Result<crate::disk::Reply> {
         let budget = Duration::from_secs(if self.ssh.is_some() { 9 } else { 3 });
         let request = Request::Storage {
             node: self.id.clone(),
         };
-        let bytes = self.exchange(root, request, budget).await?;
+        let bytes = self.exchange(root, access, request, budget).await?;
         let reply: crate::disk::Reply = serde_json::from_slice(&bytes)?;
         ensure!(reply.valid_for(&self.id), "invalid storage response");
         Ok(reply)
     }
 
-    pub async fn discover_hermes(&self, root: &Path, review: Option<Review>) -> Result<Discovery> {
+    pub async fn discover_hermes(
+        &self,
+        root: &Path,
+        access: Access<'_>,
+        review: Option<Review>,
+    ) -> Result<Discovery> {
         let req = Request::DiscoverHermes {
             node: self.id.clone(),
             review: review.clone(),
         };
-        let bytes = self.exchange(root, req, Duration::from_secs(12)).await?;
+        let bytes = self
+            .exchange(root, access, req, Duration::from_secs(12))
+            .await?;
         let reply: Discovery = serde_json::from_slice(&bytes)?;
         ensure!(
             reply.validate(&self.id, review.as_ref()),
@@ -225,6 +336,43 @@ impl Machine {
         );
         Ok(reply)
     }
+}
+
+pub(crate) fn spawn_exchange(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+pub(crate) async fn exchange_child(
+    mut child: Child,
+    req: Request,
+    deadline: Duration,
+) -> Result<Vec<u8>> {
+    timeout(deadline, async {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&req)?)
+            .await?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(524289)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(
+            bytes.len() <= 524288 && child.wait().await?.success(),
+            "node failed"
+        );
+        Ok(bytes)
+    })
+    .await?
 }
 pub(crate) fn valid_revision(revision: &str) -> bool {
     revision.len() == 64

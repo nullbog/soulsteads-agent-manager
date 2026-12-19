@@ -6,6 +6,7 @@
 - [Connect another machine](operations.md#additional-machines) — restrict SSH access to the node helper.
 - [Register Hermes across machines](operations.md#hermes-across-machines) or [register OpenClaw and inspect shared components](operations.md#openclaw-and-shared-components).
 - [Choose what a node can do](operations.md#node-helper) — register resources and grant specific actions.
+- [Manage credentials in Vault](vault.md) — store API secrets and approve SSH keys for individual machines.
 - [Open native applications](operations.md#connect-native-applications) — connect chat and other tools.
 - [Onboarding, migration and recovery](recovery.md) — import a profile or move a committed Agent Home.
 - [Development checks](operations.md#development-checks) — run tests and exercise the web UI.

@@ -2,13 +2,20 @@
 name = "soulsteads-agent-manager"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["Scott Glover"]
 description = "Manage agent profiles and services across machines from one private console"
 repository = "https://github.com/soulsteads/soulsteads-agent-manager"
 publish = false
 
+[features]
+default = ["vault"]
+vault = ["dep:age", "dep:base64"]
+
 [dependencies]
+age = { version = "=0.13.0", default-features = false, optional = true }
+base64 = { version = "0.23", optional = true }
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
