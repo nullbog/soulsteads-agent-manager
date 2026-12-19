@@ -105,6 +105,17 @@ embed=true
     );
     const button = (name) => page.getByRole("button", { name, exact: true });
     assert.equal((await page.goto(url)).status(), 200);
+    assert.equal(
+      await page.locator("#signin .mark svg").count(),
+      1,
+      "Manager fleet mark",
+    );
+    assert.equal(
+      await page
+        .locator("aside")
+        .evaluate((e) => getComputedStyle(e).backgroundColor),
+      "rgb(19, 33, 49)",
+    );
     await page.getByLabel("Access key").fill(key);
     await button("Sign in").click();
     await page

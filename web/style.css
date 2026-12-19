@@ -6,13 +6,17 @@
 }
 :root {
   font:
-    15px/1.5 system-ui,
+    15px/1.5 Geist,
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
     sans-serif;
-  color: #1c302f;
-  background: #f5f7f6;
-  --line: #d9e2df;
-  --accent: #10685b;
-  --muted: #556967;
+  color: #152333;
+  background: #f3f5f7;
+  --line: #d8e0e8;
+  --accent: #146254;
+  --muted: #526274;
 }
 body,
 h1,
@@ -70,27 +74,26 @@ summary {
   cursor: pointer;
 }
 button:hover {
-  background: #edf6f3;
+  background: #e8f3ef;
 }
 button:disabled {
   opacity: 0.55;
   cursor: wait;
 }
-button.primary,
-.mark {
+button.primary {
   background: var(--accent);
   color: white;
   border-color: transparent;
 }
 .primary:hover {
-  background: #084c42;
+  background: #0d5146;
 }
 .danger,
 #problem {
-  color: #9f3526;
+  color: #982b3f;
 }
 :focus-visible {
-  outline: 3px solid #1880c4;
+  outline: 3px solid #1261c1;
   outline-offset: 2px;
 }
 #login {
@@ -103,11 +106,11 @@ button.primary,
 dialog,
 .card,
 .stat {
-  border-radius: 16px;
+  border-radius: 12px;
   background: white;
   border: 1px solid var(--line);
   padding: 22px;
-  box-shadow: 0 2px 3px #102f2a04;
+  box-shadow: 0 2px 3px #172c4210;
   overflow-wrap: anywhere;
   min-width: 0;
 }
@@ -133,7 +136,8 @@ dialog,
   border-radius: 12px;
   height: 40px;
   width: 40px;
-  font: bold 24px Georgia;
+  background: #132131;
+  border: 1px solid #87e3c6;
 }
 #shell {
   display: grid;
@@ -142,8 +146,8 @@ dialog,
 }
 aside {
   padding: 26px 14px;
-  background: #142e30;
-  color: #e8f4f2;
+  background: #132131;
+  color: #dce7f2;
   display: flex;
   flex-direction: column;
   gap: 26px;
@@ -160,10 +164,6 @@ aside {
   color: #b8cfcd;
   font-weight: 400;
 }
-.brand .mark {
-  color: #173a37;
-  background: #98e4c4;
-}
 nav {
   display: grid;
   gap: 6px;
@@ -177,7 +177,7 @@ aside button {
 }
 aside button:hover,
 aside [aria-current="page"] {
-  background: #295050;
+  background: #354659;
   color: #fff;
 }
 aside :focus-visible {

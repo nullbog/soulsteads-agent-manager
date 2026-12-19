@@ -149,6 +149,26 @@ pub struct Service {
     pub pid: u32,
     pub restarts: u64,
     pub invocation: String,
+    pub unit_file_state: Option<String>,
+    pub uptime_seconds: Option<u64>,
+    #[serde(skip)]
+    active_since_us: Option<u64>,
+}
+
+// Compare systemd's monotonic timestamp only with the clock on the same node.
+fn monotonic_us() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec to this valid exclusive pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()? / 1_000)
 }
 fn systemctl() -> Command {
     let mut cmd = Command::new("/usr/bin/systemctl");
@@ -164,8 +184,9 @@ async fn observe(unit: &str) -> Option<Service> {
         systemctl()
             .args([
                 "show",
+                "--all",
                 "-p",
-                "Id,LoadState,ActiveState,SubState,InvocationID,MainPID,NRestarts",
+                "Id,LoadState,ActiveState,SubState,InvocationID,MainPID,NRestarts,UnitFileState,ActiveEnterTimestampMonotonic",
                 "--",
                 unit,
             ])
@@ -188,9 +209,22 @@ async fn observe(unit: &str) -> Option<Service> {
         pid: field("MainPID=")?.parse().ok()?,
         restarts: field("NRestarts=")?.parse().ok()?,
         invocation: field("InvocationID=")?.into(),
+        unit_file_state: field("UnitFileState=")
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+        active_since_us: field("ActiveEnterTimestampMonotonic=").and_then(|v| v.parse().ok()),
+        uptime_seconds: None,
     })
 }
 impl Service {
+    fn uptime_at(&self, now: u64) -> Option<u64> {
+        if !self.running() {
+            return None;
+        }
+        let since = self.active_since_us.filter(|t| *t != 0)?;
+        Some(now.checked_sub(since)? / 1_000_000)
+    }
+
     fn running(&self) -> bool {
         self.state == "active"
             && self.sub == "running"
@@ -245,6 +279,10 @@ impl Resource {
         hash.update(policy);
         hash.update(serde_json::to_vec(&item).unwrap());
         item.revision = format!("{:x}", hash.finalize());
+        // Elapsed time is display data, not a change to action authority.
+        if let Some(service) = &mut item.service {
+            service.uptime_seconds = monotonic_us().and_then(|now| service.uptime_at(now));
+        }
         item
     }
     fn checker(&self) -> Option<Command> {
@@ -321,6 +359,12 @@ impl Resource {
             Outcome::Unknown
         }
     }
+}
+
+pub(crate) fn validate_plan(text: &str, node: &str) -> Result<()> {
+    let policy: Policy =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid generated policy"))?;
+    validate(&policy, node)
 }
 
 fn validate(policy: &Policy, node: &str) -> Result<()> {
@@ -454,6 +498,32 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
         resources,
         outcome,
     })
+}
+
+#[test]
+fn uptime_requires_a_running_unit_and_a_plausible_monotonic_timestamp() {
+    let mut service = Service {
+        state: "active".into(),
+        sub: "running".into(),
+        pid: 12,
+        restarts: 0,
+        invocation: "1".repeat(32),
+        unit_file_state: None,
+        active_since_us: Some(100),
+        uptime_seconds: None,
+    };
+    assert_eq!(service.uptime_at(99), None);
+    assert_eq!(service.uptime_at(100), Some(0));
+    assert_eq!(service.uptime_at(2_000_099), Some(1));
+    service.active_since_us = Some(0);
+    assert_eq!(service.uptime_at(3_000_000), None);
+    service.active_since_us = None;
+    assert_eq!(service.uptime_at(3_000_000), None);
+    service.active_since_us = Some(100);
+    for state in ["inactive", "failed", "activating"] {
+        service.state = state.into();
+        assert_eq!(service.uptime_at(3_000_000), None);
+    }
 }
 
 #[tokio::test]

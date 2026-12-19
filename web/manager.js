@@ -14,6 +14,7 @@
   };
   const tabs = [
     "Overview",
+    "Hermes fleet",
     "Agents",
     "Machines",
     "Services",
@@ -200,7 +201,7 @@
     $("impact").textContent =
       action === "check"
         ? "Run the registered native check. Only its exit result is reported."
-        : `${r.unit} · ${r.service.state}. This affects the entire service, including linked agents and child processes. Verify that no work will be interrupted.`;
+        : `${r.unit} · ${r.service.state}. This affects the entire service, including child processes. Linked agents: ${r.agents.join(", ") || "not listed"}. Verify that no work will be interrupted.`;
     $("go").textContent = "Confirm " + action;
     $("confirm").showModal();
     $("cancel").focus();
@@ -247,15 +248,48 @@
   $("confirm").onclose = () => (intent = null);
   $("close").onclick = () => $("workspace").close();
   $("workspace").onclose = () => $("frame").replaceChildren();
+  function agentIds(r) {
+    if (r.agents.length) return r.agents;
+    return ["home", "hermes", "openclaw"].includes(r.kind) ? [r.id] : [];
+  }
+  function serviceState(r) {
+    if (!r.unit) return "No unit";
+    const s = r.service;
+    if (!s) return "Unavailable";
+    if (s.state === "failed") return "Failed";
+    if (s.state === "inactive" && s.pid === 0) return "Stopped";
+    if (
+      s.state === "active" &&
+      s.sub === "running" &&
+      s.pid > 0 &&
+      /^[a-fA-F0-9]{32}$/.test(s.invocation)
+    )
+      return "Running";
+    return "Other";
+  }
+  function uptime(seconds) {
+    if (!Number.isSafeInteger(seconds) || seconds < 0) return "unknown";
+    const days = Math.floor(seconds / 86400),
+      hours = Math.floor(seconds / 3600) % 24,
+      minutes = Math.floor(seconds / 60) % 60;
+    return [
+      days && `${days}d`,
+      (days || hours) && `${hours}h`,
+      (days || hours || minutes) && `${minutes}m`,
+      `${seconds % 60}s`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
   function observations(r) {
     const chips = [];
     const s = r.service;
     if (r.unit) {
-      const running = s?.state === "active" && s.sub === "running" && s.pid > 0;
+      const status = serviceState(r);
       chips.push(
         badge(
-          s ? `${s.state} · ${s.sub}` : "Unit unavailable",
-          running ? "good" : "warn",
+          s ? `${status} · ${s.state}/${s.sub}` : "Unit unavailable",
+          status === "Running" ? "good" : "warn",
         ),
       );
     }
@@ -280,13 +314,18 @@
       box("row", ...observations(r)),
     );
     if (r.unit) row.append(el("code", r.unit));
-    if (r.service)
+    if (r.service) {
+      if (serviceState(r) === "Running")
+        row.append(
+          el("strong", `Uptime · ${uptime(r.service.uptime_seconds)}`),
+        );
       row.append(
         el(
           "small",
-          `PID ${r.service.pid} · ${r.service.restarts} automatic restarts`,
+          `${r.service.pid ? "PID " + r.service.pid : "No main PID"} · ${r.service.restarts} automatic restarts · Unit file: ${r.service.unit_file_state || "unknown"}`,
         ),
       );
+    }
     const controls = box("row controls");
     for (const app of apps.filter(
       (a) => a.node === m.id && a.resource === r.id,
@@ -325,7 +364,10 @@
     $("scope").textContent = host || "All machines";
     for (const b of document.querySelectorAll("nav button"))
       b.setAttribute("aria-current", b.textContent === tab ? "page" : "false");
-    $("product").hidden = ["Machines", "Activity"].includes(tab);
+    $("product").hidden = ["Machines", "Activity", "Hermes fleet"].includes(
+      tab,
+    );
+    $("serviceState").hidden = tab !== "Services";
     $("filters").hidden = tab === "Setup";
     $("tools").hidden = tab === "Setup";
     if (tab === "Setup") {
@@ -341,15 +383,7 @@
       return;
     }
     if (tab === "Overview") {
-      const groups = new Set(
-        all.flatMap(({ r }) =>
-          r.agents.length
-            ? r.agents
-            : ["home", "hermes", "openclaw"].includes(r.kind)
-              ? [r.id]
-              : [],
-        ),
-      );
+      const groups = new Set(all.flatMap(({ r }) => agentIds(r)));
       const stats = [
         [
           "Machines reporting",
@@ -384,6 +418,81 @@
         );
       out.append(el("h2", "Fleet inventory"));
       grid(rows.map(resource), "No matching resources reported.");
+    } else if (tab === "Hermes fleet") {
+      out.append(
+        text(
+          `Only Hermes services (kind="hermes") can link to profiles. A profile's own unit is linked directly. A separate Hermes unit on the same machine must explicitly list a profile agent ID (the profile's own ID if none are set). Generic Gateway services (kind="gateway") are listed separately in Services. A running Hermes gateway does not establish that an agent is responding.`,
+        ),
+      );
+      let displayed = 0;
+      for (const m of machines) {
+        if (!m.online) {
+          out.append(
+            box(
+              "warning",
+              el(
+                "strong",
+                `${m.id} · Inventory unavailable. Profile and service states unknown.`,
+              ),
+            ),
+          );
+          continue;
+        }
+        const entries = m.resources.filter((r) => r.kind === "hermes");
+        const units = entries.filter((r) => r.unit);
+        const selected = entries.filter((r) =>
+          match(m.id, m.group, r.id, r.unit, ...r.agents),
+        );
+        if (!selected.length) continue;
+        displayed++;
+        out.append(el("h2", m.id));
+        const profiles = selected.filter((r) => r.presence !== "unconfigured");
+        const linked = new Set(selected.filter((r) => r.unit));
+        if (profiles.length) {
+          out.append(el("h3", "Profiles"));
+          grid(
+            profiles.map((r) => {
+              const ids = agentIds(r);
+              const matches = units.filter(
+                (u) => u === r || u.agents.some((id) => ids.includes(id)),
+              );
+              const card = resource({ m, r });
+              if (!matches.length)
+                card.append(badge("No linked Hermes service", "warn"));
+              if (matches.length > 1)
+                card.append(
+                  badge("Multiple service links · review ownership", "warn"),
+                );
+              for (const u of matches) {
+                linked.add(u);
+                if (u !== r)
+                  card.append(
+                    text(`Linked Hermes service: ${u.id} · ${serviceState(u)}`),
+                  );
+              }
+              return card;
+            }),
+          );
+        }
+        const separate = [...linked].filter((r) => !profiles.includes(r));
+        if (separate.length) {
+          out.append(el("h3", "User services"));
+          grid(separate.map((r) => resource({ m, r })));
+        }
+        const probes = selected.filter(
+          (r) => !r.unit && r.presence === "unconfigured",
+        );
+        if (probes.length) {
+          out.append(el("h3", "Connection probes"));
+          grid(probes.map((r) => resource({ m, r })));
+        }
+      }
+      if (!displayed)
+        out.append(
+          text(
+            "No matching Hermes entries reported. Use hermes-plan on each machine to draft a local policy.",
+          ),
+        );
     } else if (tab === "Machines") {
       grid(
         machines
@@ -422,13 +531,7 @@
     } else if (tab === "Agents") {
       const index = new Map();
       for (const row of rows) {
-        const r = row.r;
-        const ids = r.agents.length
-          ? r.agents
-          : ["home", "hermes", "openclaw"].includes(r.kind)
-            ? [r.id]
-            : [];
-        for (const id of new Set(ids)) {
+        for (const id of new Set(agentIds(row.r))) {
           if (!index.has(id)) index.set(id, []);
           index.get(id).push(row);
         }
@@ -443,17 +546,45 @@
             "No matching agents. Assign agent IDs in the node policy to group shared services.",
           ),
         );
-    } else if (tab === "Services")
-      grid(
-        rows
-          .filter(
-            ({ r }) =>
-              r.unit || !["home", "hermes", "openclaw"].includes(r.kind),
-          )
-          .map(resource),
-        "No matching services.",
+    } else if (tab === "Services") {
+      const services = rows.filter(
+        ({ r }) => r.unit || !["home", "hermes", "openclaw"].includes(r.kind),
       );
-    else if (tab === "Applications") {
+      const filter = $("serviceState").value;
+      const counts = ["Running", "Stopped", "Failed", "Unavailable", "Other"].map(
+        (label) =>
+          box(
+            "stat",
+            el(
+              "strong",
+              services.filter(({ r }) => serviceState(r) === label).length,
+            ),
+            el("small", label),
+          ),
+      );
+      out.append(
+        box("stats", ...counts),
+        text(
+          "Last check · Counts reflect matching units before state filtering. Refresh for current uptime. Running does not confirm application health.",
+        ),
+      );
+      for (const m of machines.filter((m) => !m.online))
+        out.append(
+          box(
+            "warning",
+            el(
+              "strong",
+              `${m.id} · Inventory unavailable. Service states unknown and excluded from counts.`,
+            ),
+          ),
+        );
+      grid(
+        services
+          .filter(({ r }) => !filter || serviceState(r) === filter)
+          .map(resource),
+        "No matching services reported.",
+      );
+    } else if (tab === "Applications") {
       out.append(
         text(
           "Native applications keep their own sign-in and sessions. Use a new tab if embedding is blocked.",
@@ -528,7 +659,15 @@
         }),
       );
   select("product", "All products", Object.entries(names));
-  for (const id of ["machine", "product", "query"]) $(id).oninput = render;
+  select(
+    "serviceState",
+    "All service states",
+    ["Running", "Stopped", "Failed", "Unavailable", "Other", "No unit"].map(
+      (s) => [s, s],
+    ),
+  );
+  for (const id of ["machine", "product", "query", "serviceState"])
+    $(id).oninput = render;
   $("refresh").onclick = () => refresh();
   $("logout").onclick = () => logout();
   $("signin").onsubmit = (e) => {
@@ -540,6 +679,7 @@
     session++;
     tab = "Overview";
     $("product").value = "";
+    $("serviceState").value = "";
     $("problem").textContent = "Connecting…";
     refresh();
   };

@@ -1,6 +1,6 @@
 # Agent Manager operator guide
 
-[Overview](../README.md) · [Install as a service](service.md) · [Start the console](#start-the-web-console) · [Remote machines](#additional-machines) · [Node policy](#node-helper) · [Recovery](recovery.md) · [Development](#development-checks)
+[Overview](../README.md) · [Install as a service](service.md) · [Start the console](#start-the-web-console) · [Hermes fleet](#first-fleet-hermes-across-machines) · [Services](#service-status-and-control) · [Remote machines](#additional-machines) · [Node policy](#node-helper) · [Recovery](recovery.md) · [Development](#development-checks)
 
 Optional fleet management for independent agent machines. Stopping Manager does not stop agents, own their sessions, change routing or replace their native tools.
 
@@ -8,7 +8,7 @@ Use **Setup** for guided registration, new Homes, Hermes import, backup, recover
 
 ## Start the web console
 
-To run Manager as a user service, use the [installer](service.md) instead of the manual setup below.
+To run Manager as a user service, use the [installer](service.md) instead of the manual setup below. If you [installed with Homebrew](service.md#homebrew-macos-and-linux), skip the build and replace the `manager` assignment below with `brew_prefix="$(brew --prefix soulsteads/manager/soulsteads-agent-manager)" && manager="$brew_prefix/bin/soulsteads-agent-manager"`. Confirm the path before proceeding.
 
 From a trusted checkout on Linux or macOS, build with stable Rust (1.89 or later), a C compiler and `cargo build --release --locked`. The UI is embedded in the binary. The manual setup uses OpenSSL to generate the sign-in key. Use OpenSSH for remote hosts. Service observations and controls require Linux nodes with systemd user services. On macOS nodes, use path, CLI and TCP observations and omit `unit` and `control`.
 
@@ -47,6 +47,47 @@ Open the printed loopback URL and enter the key from the private file. Do not po
 Do not expose the listener directly; for a remote browser use a private SSH tunnel with the same loopback port at both ends. Only trust apps you operate. Keep all settings and `activity.db` private; restart to load new settings.
 
 **Agents** groups matching agent IDs across machines. Set distinct IDs for unrelated agents. A Home, Hermes or OpenClaw entry without `agents` defaults to its own ID. **Services** includes supporting products. Search and filter observations, inspect a machine or run a granted action. Refresh before acting. A reporting machine can have failed services. The overview metrics describe the selected machine scope before text and product filters. **Activity** shows the latest 200 requests; the database retains older receipts. Requests use unique tickets, one pending request per node, no automatic retries. Unknown means the effect is unresolved, including interrupted operations on server restart. Inspect the target before retrying. Service checks and changes are not a substitute for application-level checks.
+
+### First fleet: Hermes across machines
+
+Start read-only. On each approved machine, run the planner as the account that owns Hermes. Use a trusted, stable directory and the machine ID from `fleet.toml` (`east` here, `local` for an installer-created node). Pass the absolute, physical **parent Hermes home**, not a named profile's home. Set `manager` to the absolute path of the installed binary on that machine. Run the first command to review the profiles. Use the second only for a Linux gateway whose routing you have confirmed.
+
+```sh
+umask 077
+"$manager" hermes-plan east "$HOME/.hermes"
+"$manager" hermes-plan east "$HOME/.hermes" --gateway hermes-gateway.service --linked default --linked design
+```
+
+These commands print a local TOML draft, not a registration. Protect the output: it contains local paths and profile names. The planner checks for regular `config.yaml` markers in the root and non-hidden direct `profiles/NAME` directories. It reads no config contents, credentials or sessions. Symlinks, duplicate directory aliases and unsupported names require manual review. Generated logical IDs use `machine.profile` (64 characters total, no dots in profile names). Check for collisions and remove entries outside the desired scope before using the draft as your [node policy](#node-helper). Do not overwrite existing policies. No CLI or service control grants are generated.
+
+`--linked` records your assertion; it does not inspect or change routes. The planner accepts one gateway with up to 32 links. For independent services, declare each additional unit manually with its own verified agent IDs. Never start a second gateway for a profile already served by a shared gateway.
+
+Register the local machine or [connect additional machines](#additional-machines). Open **Hermes fleet** to compare profiles and services by host. Only services with `kind = "hermes"` can link to profiles; `hermes-plan` uses this kind for Hermes gateways. A profile and unit on the same resource are linked directly. A separate Hermes unit must be on the same machine and explicitly list one of the profile's logical IDs in `agents`. If the profile has no `agents`, use its resource ID. Matching a service name or ID alone does not establish a link, even if **Agents** groups those resources together. Generic **Gateway** entries (`kind = "gateway"`) remain visible in **Services** and are not evidence that a Hermes process is serving a profile.
+
+An unlinked profile is not necessarily stopped. A running gateway is not evidence of an active session, provider availability or working message delivery. **Refresh** samples the registered resources. Rerun the planner locally and review changes when adding profiles.
+
+### Service status and control
+
+In **Services**, choose a machine, product and state, or search by unit or linked agent. Counts cover matching registered systemd user units before the state filter. **Other** includes transitions and `active/exited`. **No unit** means no systemd binding. Neither file presence nor TCP connectivity counts as running. Offline machines are listed separately, not counted as stopped.
+
+Select **Refresh** to sample again. Uptime is measured at the last check using the node's monotonic clock since systemd entered active, excluding suspend. Missing timing information is unknown, not zero. Unit file state (such as enabled) is separate from running state. Automatic restarts are systemd's count, not a history of operator actions.
+
+Add entries under the node's `id` in its policy using actual names from `systemctl --user list-unit-files --type=service`. Use the exact logical IDs from your profile entries. For example:
+
+```toml
+[[resource]]
+id = "shared-hermes"
+kind = "hermes"
+unit = "hermes-gateway.service"
+agents = ["east.default", "east.design"]
+
+[[resource]]
+id = "team-board"
+kind = "workboard"
+unit = "soulsteads-workboard.service"
+```
+
+Register a shared gateway once with all affected profiles. Do not add a second entry if the planner already included it. Nothing is automatically enrolled or enabled. To allow changes, follow the [node policy precautions](#node-helper) and explicitly grant `control = true` for each intended daemon. The UI offers Start for inactive or failed units without a main PID, or Stop and Restart for confirmed running units. Check affected agents and child processes before confirming. Refresh after an uncertain outcome; do not retry blindly. A unit restart does not guarantee that sessions or connections recovered.
 
 ### Additional machines
 
@@ -137,6 +178,10 @@ cargo build --locked
 python3 tests/fleet.py
 python3 tests/install.py
 ```
+
+On Linux with Bubblewrap and private user namespaces available, run `cargo test --locked --test hermes_mounts -- --ignored` to verify mounted profiles and duplicate-directory refusal.
+
+For the read-only Chromium service test, set `HERMES_UNIT` and `SOULSTEADS_UNIT` to distinct running user services on the test host, plus `MANAGER_BIN` (absolute path), `CHROMIUM` and Playwright as below. Run `node tests/services.cjs`. It compares two snapshots with systemd, checks profile links, filters and offline states, and never submits service actions.
 
 `tests/install.py` uses an isolated home and substitutes for the OS service managers. It runs the real Manager binary on loopback from both generated service definitions, checks authenticated fleet access and repeat-install refusal, and does not load jobs into your session. By default it uses the debug build above; `MANAGER_BIN` can point to an absolute path for another compatible build. The [CI workflow](https://github.com/soulsteads/soulsteads-agent-manager/actions/workflows/ci.yml) runs the native checks on Linux and macOS.
 

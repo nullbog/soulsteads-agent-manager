@@ -1,3 +1,4 @@
+mod hermes;
 mod journal;
 mod node;
 mod recovery;
@@ -15,6 +16,17 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print a local, observation-only node policy from Hermes config markers.
+    HermesPlan {
+        node: String,
+        root: PathBuf,
+        /// Exact systemd user gateway unit. No gateway is inferred.
+        #[arg(long)]
+        gateway: Option<String>,
+        /// Verified profile served by that gateway. Repeat for shared gateways.
+        #[arg(long)]
+        linked: Vec<String>,
+    },
     /// Save a clean Agent Home's current commit and its history in a private Git bundle.
     Backup {
         home: PathBuf,
@@ -43,6 +55,15 @@ enum Command {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::HermesPlan {
+            node,
+            root,
+            gateway,
+            linked,
+        } => print!(
+            "{}",
+            hermes::plan(&node, &root, gateway.as_deref(), &linked)?
+        ),
         Command::Backup { home, archive, cli } => recovery::backup(&home, &archive, &cli)?,
         Command::Restore {
             archive,
