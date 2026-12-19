@@ -4,6 +4,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
+const { createHash, randomUUID } = require("node:crypto");
 const path = require("node:path");
 const playwright = require("playwright");
 
@@ -65,7 +66,7 @@ async function main() {
     async function signIn() {
       await page.getByLabel("Access key").fill(fs.readFileSync(file("key"), "utf8"));
       await button("Sign in").press("Enter");
-      await button("Refresh").waitFor();
+      await page.locator("#shell").waitFor({ state: "visible" });
       await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
     }
     async function refresh() {
@@ -342,6 +343,263 @@ async function main() {
     await refresh();
     await option("Renamed Remotely (atlas-next) · Discovered").waitFor({ state: "attached" });
     assert.deepEqual(writes, []);
+    if (process.env.MANAGER_SKILLSTORE_ARTIFACT) {
+      const selected = process.env.MANAGER_SKILLSTORE_TARGET === "local" ? local : remote;
+      const other = selected === local ? remote : local;
+      const archive = file("skillstore-owner");
+      fs.mkdirSync(archive, { mode: 0o700 });
+      fs.mkdirSync(file("skillstore-owner/receipts"), { mode: 0o700 });
+      const artifact = file("skillstore-owner/pinned-skillstore");
+      fs.copyFileSync(process.env.MANAGER_SKILLSTORE_ARTIFACT, artifact, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(artifact, 0o700);
+      const digest = createHash("sha256").update(fs.readFileSync(artifact)).digest("hex");
+      const executable = file("skillstore-owner/soulsteads-skillstore");
+      const registry = file("skillstore-owner/registry");
+      const ownersConfig = selected === local ? file("config") : file("home/.config");
+      fs.mkdirSync(path.join(ownersConfig, "systemd/user"), { recursive: true, mode: 0o700 });
+      const unit = path.join(ownersConfig, "systemd/user/soulsteads-agent-skillstore.service");
+      const effects = () => [executable, registry, unit].map((entry) => fs.existsSync(entry));
+      const menu = button("Menu");
+      const setup = async () => {
+        if (await menu.isVisible() && await menu.getAttribute("aria-expanded") === "false") await menu.press("Enter");
+        await button("Setup").press("Enter");
+        await page.getByLabel("Task").selectOption("skillstore");
+        assert.equal(await page.locator("#plan").getByRole("heading", { name: "Install Skillstore" }).count(), 1,
+          "the installed Manager must render the Skillstore task: " + errors.join("; "));
+      };
+      await setup();
+      const target = page.getByRole("combobox", { name: "Skillstore machine", exact: true });
+      const installUrl = origin + "/api/skillstore-install/" + selected;
+      const post = (data) => page.request.post(installUrl, { headers: { ...headers, Origin: origin }, data });
+      assert.equal((await page.request.get(installUrl)).status(), 401);
+      if (selected === remote) {
+        const currentPolicy = fs.readFileSync(policy(remote));
+        fs.writeFileSync(policy(remote), unconfigured.replace('display_name = "Explicit SSH Label"\n', ''));
+        write("legacy", "");
+        try {
+          await target.selectOption(remote);
+          await page.getByText("Installation status unavailable.", { exact: false }).waitFor();
+          assert.equal(await button("Preview installation").count(), 0);
+          assert.equal((await inventory()).online, true);
+        } finally {
+          fs.unlinkSync(file("legacy"));
+          fs.writeFileSync(policy(remote), currentPolicy);
+        }
+      }
+      await target.selectOption(other);
+      await page.getByText("Installation status unavailable.", { exact: false }).waitFor();
+      assert.equal(await button("Preview installation").count(), 0);
+      assert.deepEqual(effects(), [false, false, false]);
+      append(selected, `[[resource]]
+id = "skillstore-service"
+kind = "skillstore"
+unit = "soulsteads-agent-skillstore.service"
+port = 8765
+[skillstore_install]
+artifact = ${JSON.stringify(artifact)}
+artifact_sha256 = "${digest}"
+executable = ${JSON.stringify(executable)}
+registry = ${JSON.stringify(registry)}
+reviewer = "fixture-reviewer"
+state = ${JSON.stringify(file("skillstore-owner/receipts"))}`);
+      const enrolledPolicy = fs.readFileSync(policy(selected), "utf8");
+      fs.writeFileSync(policy(selected), enrolledPolicy.replace(digest, "0".repeat(64)));
+      await target.selectOption(selected);
+      await page.getByText("The machine declined the request.", { exact: false }).waitFor();
+      assert.equal(await button("Preview installation").count(), 0);
+      assert.deepEqual(effects(), [false, false, false]);
+      fs.writeFileSync(policy(selected), enrolledPolicy);
+      await button("Check installation status").press("Enter");
+      await button("Preview installation").waitFor();
+      const preview = await (await page.request.get(installUrl + "/preview", { headers })).json();
+      assert.equal(preview.outcome, "ready");
+      assert.equal(preview.artifact_sha256, digest);
+      assert.doesNotMatch(JSON.stringify(preview), /\/mnt\/fixture|fixture-reviewer/);
+      const invalidTicket = randomUUID();
+      assert.equal((await post({ revision: preview.revision, ticket: invalidTicket, executable })).status(), 422);
+      assert.equal((await post({ revision: "0".repeat(64), ticket: invalidTicket })).status(), 409);
+      assert.equal((await post({ revision: preview.revision, ticket: "00000000-0000-0000-0000-000000000000" })).status(), 400);
+      fs.writeFileSync(policy(selected), enrolledPolicy.replace("fixture-reviewer", "fixture-revised-reviewer"));
+      try {
+        assert.equal((await post({ revision: preview.revision, ticket: invalidTicket })).status(), 409);
+      } finally {
+        fs.writeFileSync(policy(selected), enrolledPolicy);
+      }
+      assert.equal(await (await page.request.get(installUrl + "/latest", { headers })).json(), null);
+      const view = page.locator("#plan");
+      assert(await view.getByText(digest, { exact: true }).isVisible());
+      const hold = async (url, respond) => {
+        let release, received, completed;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const started = new Promise((resolve) => { received = resolve; });
+        const finished = new Promise((resolve) => { completed = resolve; });
+        const handler = async (route) => {
+          received();
+          try {
+            await gate;
+            await respond(route);
+          } finally {
+            completed();
+          }
+        };
+        await page.route(url, handler);
+        return { release, started, finished, stop: async () => {
+          release();
+          await page.unroute(url, handler);
+        } };
+      };
+      const previewUrl = installUrl + "/preview";
+      const delayedOwner = await hold(previewUrl, (route) => route.continue());
+      try {
+        await button("Preview installation").press("Enter");
+        await delayedOwner.started;
+        await target.selectOption(other);
+        await page.getByText("Installation status unavailable.", { exact: false }).waitFor();
+        const latePreview = page.waitForResponse(previewUrl);
+        delayedOwner.release();
+        assert.equal((await latePreview).status(), 200);
+        await delayedOwner.finished;
+        assert.equal(await target.inputValue(), other);
+        assert.equal(await button("Confirm installation").count(), 0);
+        await view.getByText("Installation status unavailable.", { exact: false }).waitFor();
+      } finally {
+        await delayedOwner.stop();
+      }
+
+      const signedOutPreview = await hold(previewUrl, (route) => route.continue());
+      try {
+        await target.selectOption(selected);
+        await button("Preview installation").press("Enter");
+        await signedOutPreview.started;
+        if (await menu.isVisible() && await menu.getAttribute("aria-expanded") === "false") await menu.press("Enter");
+        await button("Sign out").press("Enter");
+        await page.getByLabel("Access key").waitFor();
+        await signIn();
+        await setup();
+        await target.selectOption(other);
+        const latePreview = page.waitForResponse(previewUrl);
+        signedOutPreview.release();
+        assert.equal((await latePreview).status(), 200);
+        await view.getByText("Installation status unavailable.", { exact: false }).waitFor();
+        assert.equal(await target.inputValue(), other);
+        assert.equal(await button("Confirm installation").count(), 0);
+      } finally {
+        await signedOutPreview.stop();
+      }
+
+      const offlineFleet = await hold(origin + "/api/fleet", async (route) => {
+        const response = await route.fetch();
+        const inventory = await response.json();
+        await route.fulfill({ json: inventory.map((machine) => machine.id === selected
+          ? { ...machine, online: false, resources: [] } : machine) });
+      });
+      const overview = async () => {
+        if (await menu.isVisible() && await menu.getAttribute("aria-expanded") === "false") await menu.press("Enter");
+        await button("Overview").press("Enter");
+        await button("Refresh").press("Enter");
+      };
+      try {
+        await overview();
+        await offlineFleet.started;
+        await setup();
+        await target.selectOption(selected);
+        await button("Preview installation").press("Enter");
+        await button("Confirm installation").focus();
+        offlineFleet.release();
+        await view.getByText("Machine unavailable.", { exact: false }).waitFor();
+        assert.equal(await target.inputValue(), selected);
+        assert.equal(await button("Confirm installation").count(), 0);
+        assert.equal(await target.evaluate((element) => document.activeElement === element), true);
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      } finally {
+        await offlineFleet.stop();
+      }
+      await overview();
+      await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+
+      const apps = await hold(origin + "/api/apps", (route) => route.fulfill({ status: 503 }));
+      const activity = await hold(origin + "/api/history", (route) => route.fulfill({ status: 503 }));
+      const previewGate = await hold(previewUrl, (route) => route.continue());
+      try {
+        await overview();
+        await Promise.all([apps.started, activity.started]);
+        await page.waitForFunction(() => !document.querySelector("#time").textContent.includes("Updating"));
+        await setup();
+        await target.selectOption(selected);
+        await button("Preview installation").press("Enter");
+        await previewGate.started;
+        activity.release();
+        await page.locator("#notice").getByText("activity receipts", { exact: false }).waitFor();
+        assert.equal(await target.inputValue(), selected);
+        assert(await view.getByText("Checking the selected machine…", { exact: true }).isVisible());
+        previewGate.release();
+        const confirm = button("Confirm installation");
+        await confirm.focus();
+        apps.release();
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+        assert.equal(await page.getByLabel("Task").inputValue(), "skillstore");
+        assert.equal(await target.inputValue(), selected);
+        assert(await view.getByText(digest, { exact: true }).isVisible());
+        assert.equal(await confirm.evaluate((element) => document.activeElement === element), true);
+        console.log(`PASS ${engine}: ${selected} in-flight preview and focused Confirm survived unrelated 503; stale owner and offline results invalidated review`);
+      } finally {
+        await Promise.all([apps.stop(), activity.stop(), previewGate.stop()]);
+      }
+      await button("Confirm installation").waitFor();
+      assert.deepEqual(effects(), [false, false, false]);
+      assert.equal(writes.length, 0);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+      let confirmed;
+      let delivered;
+      const discardConfirmation = async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        confirmed = route.request().postDataJSON();
+        const result = await route.fetch();
+        delivered = { status: result.status(), body: await result.json() };
+        await route.abort("failed");
+      };
+      await page.route(installUrl, discardConfirmation);
+      try {
+        const confirm = button("Confirm installation");
+        await confirm.focus();
+        const oldButton = await confirm.elementHandle();
+        await confirm.press("Enter");
+        await oldButton.evaluate((element) => element.click());
+        await page.getByText("Outcome unconfirmed.", { exact: false }).waitFor();
+      } finally {
+        await page.unroute(installUrl, discardConfirmation);
+      }
+      assert.equal(delivered.status, 200);
+      assert.equal(delivered.body.outcome, "verified");
+      assert.equal(delivered.body.ticket, confirmed.ticket);
+      assert.equal(confirmed.revision, preview.revision);
+      assert.deepEqual(effects(), [true, true, true]);
+      assert.equal(createHash("sha256").update(fs.readFileSync(executable)).digest("hex"), digest);
+      assert.equal(fs.statSync(executable).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(registry).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(unit).mode & 0o777, 0o600);
+      const unitBody = fs.readFileSync(unit, "utf8");
+      assert.match(unitBody, /127\.0\.0\.1/);
+      assert.match(unitBody, /--private-read/);
+      assert.doesNotMatch(unitBody, /SKILLSTORE_TOKEN|Authorization/);
+      assert(!fs.existsSync(path.join(ownersConfig, "systemd/user/default.target.wants/soulsteads-agent-skillstore.service")));
+      await page.reload();
+      await signIn();
+      const activityMenu = button("Menu");
+      if (await activityMenu.isVisible() && await activityMenu.getAttribute("aria-expanded") === "false") await activityMenu.press("Enter");
+      await button("Activity").press("Enter");
+      await page.locator(`details[data-ticket="${confirmed.ticket}"] summary`).press("Enter");
+      await button("Open Skillstore installation").press("Enter");
+      await page.getByText("Installation verified.", { exact: true }).waitFor();
+      assert(await page.getByText(`Receipt: ${confirmed.ticket}`, { exact: true }).isVisible());
+      assert(await button("Inspect registered Skillstore service").isVisible());
+      const unknown = await (await page.request.get(installUrl + "/receipts/" + randomUUID(), { headers })).json();
+      assert.equal(unknown.outcome, "unknown");
+      assert.equal((await post(confirmed)).status(), 409);
+      assert.equal(writes.length, 1);
+      assert.equal(new URL(writes[0]).pathname, "/api/skillstore-install/" + selected);
+      console.log(`PASS ${engine}: exact ${selected} opt-in, strict and inert preview, single owner install, lost response and reload readback, no start or enable, 320px`);
+    }
     assert.deepEqual(errors, []);
     console.log(`PASS ${engine}: restricted SSH, private staging, legacy and current manual activation, fresh review, duplicate labels, late responses, remote readback, rename, unknown host and 320px`);
   } finally {

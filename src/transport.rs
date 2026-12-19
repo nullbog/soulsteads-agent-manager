@@ -2,6 +2,9 @@ use crate::hermes::{Discovery, Review};
 use crate::node::{
     INVENTORY_PROBE_BUDGET, MAX_INVENTORY_RESOURCES, Reply, Request, read_regular_file, valid,
 };
+use crate::skillstore_install::{
+    Operation as InstallOperation, Outcome as InstallOutcome, Reply as InstallReply,
+};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -79,6 +82,44 @@ impl Fleet {
     }
 }
 impl Machine {
+    pub async fn skillstore_install(
+        &self,
+        root: &Path,
+        request: InstallOperation,
+    ) -> Result<InstallReply> {
+        let preview = matches!(request, InstallOperation::Preview);
+        let (ticket, deadline) = match &request {
+            InstallOperation::Confirm { ticket, .. } => (Some(*ticket), Duration::from_secs(65)),
+            InstallOperation::Readback { ticket } => (Some(*ticket), Duration::from_secs(12)),
+            _ => (None, Duration::from_secs(12)),
+        };
+        let bytes = self
+            .exchange(
+                root,
+                Request::SkillstoreInstall {
+                    node: self.id.clone(),
+                    request,
+                },
+                deadline,
+            )
+            .await?;
+        let reply: InstallReply = serde_json::from_slice(&bytes)?;
+        ensure!(
+            reply.node == self.id
+                && reply.ticket == ticket
+                && valid_revision(&reply.artifact_sha256)
+                && (reply.revision.is_some()
+                    == (preview && reply.outcome == InstallOutcome::Ready))
+                && reply.revision.as_deref().is_none_or(valid_revision)
+                && (ticket.is_none() || reply.outcome != InstallOutcome::Ready)
+                && (reply.outcome != InstallOutcome::Verified
+                    || (reply.executable_verified
+                        && reply.registry_initialized
+                        && reply.unit_present)),
+            "wrong Skillstore installation reply"
+        );
+        Ok(reply)
+    }
     async fn exchange(&self, root: &Path, req: Request, deadline: Duration) -> Result<Vec<u8>> {
         let mut cmd = if let Some(file) = &self.local {
             let mut cmd = Command::new(std::env::current_exe()?);
@@ -173,6 +214,12 @@ impl Machine {
         );
         Ok(reply)
     }
+}
+pub(crate) fn valid_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]

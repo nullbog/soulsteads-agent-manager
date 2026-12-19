@@ -1,4 +1,10 @@
-use crate::{node::Request as NodeRequest, transport::Fleet};
+use crate::{
+    node::Request as NodeRequest,
+    skillstore_install::{
+        Operation as InstallOperation, Outcome as InstallOutcome, Reply as InstallReply,
+    },
+    transport::{Fleet, valid_revision},
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -21,7 +27,154 @@ struct Manager {
     auth: String,
     readers: Semaphore,
     discovery_readers: Semaphore,
+    install_readers: Arc<Semaphore>,
     journal: std::sync::Mutex<crate::journal::Journal>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallConfirmation {
+    revision: String,
+    ticket: uuid::Uuid,
+}
+
+async fn install_status(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+) -> Result<Json<InstallReply>, Code> {
+    read_install(&app, &node, InstallOperation::Status).await
+}
+
+async fn install_preview(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+) -> Result<Json<InstallReply>, Code> {
+    read_install(&app, &node, InstallOperation::Preview).await
+}
+
+async fn install_readback(
+    State(app): State<App>,
+    axum::extract::Path((node, ticket)): axum::extract::Path<(String, uuid::Uuid)>,
+) -> Result<Json<InstallReply>, Code> {
+    let reply = read_install(&app, &node, InstallOperation::Readback { ticket }).await?;
+    if reply.outcome == InstallOutcome::Verified {
+        app.journal
+            .lock()
+            .map_err(storage_error)?
+            .verify_install(&node, ticket)
+            .map_err(storage_error)?;
+    }
+    Ok(reply)
+}
+
+async fn install_latest(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+) -> Result<Json<Option<Value>>, Code> {
+    if !app.fleet.machine.iter().any(|m| m.id == node) {
+        return Err(Code::NOT_FOUND);
+    }
+    Ok(Json(
+        app.journal
+            .lock()
+            .map_err(storage_error)?
+            .latest_install(&node)
+            .map_err(storage_error)?,
+    ))
+}
+
+async fn read_install(
+    app: &App,
+    node: &str,
+    request: InstallOperation,
+) -> Result<Json<InstallReply>, Code> {
+    let machine = app
+        .fleet
+        .machine
+        .iter()
+        .find(|m| m.id == node)
+        .ok_or(Code::NOT_FOUND)?;
+    let _permit = app
+        .install_readers
+        .try_acquire()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    machine
+        .skillstore_install(&app.root, request)
+        .await
+        .map(Json)
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)
+}
+
+async fn install_confirm(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+    Json(i): Json<InstallConfirmation>,
+) -> Result<Json<InstallReply>, Code> {
+    if i.ticket.is_nil() || !valid_revision(&i.revision) {
+        return Err(Code::BAD_REQUEST);
+    }
+    let index = app
+        .fleet
+        .machine
+        .iter()
+        .position(|m| m.id == node)
+        .ok_or(Code::NOT_FOUND)?;
+    let permit = app
+        .install_readers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let preview = app.fleet.machine[index]
+        .skillstore_install(&app.root, InstallOperation::Preview)
+        .await
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    if preview.outcome != InstallOutcome::Ready
+        || preview.revision.as_deref() != Some(i.revision.as_str())
+    {
+        return Err(Code::CONFLICT);
+    }
+    if !app
+        .journal
+        .lock()
+        .map_err(storage_error)?
+        .begin_install(&node, &i.revision, i.ticket)
+        .map_err(storage_error)?
+    {
+        return Err(Code::CONFLICT);
+    }
+    // Keep the bounded exact-ticket call alive if the browser loses its connection.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let result = app.fleet.machine[index]
+            .skillstore_install(
+                &app.root,
+                InstallOperation::Confirm {
+                    revision: i.revision,
+                    ticket: i.ticket,
+                },
+            )
+            .await
+            .and_then(|reply| {
+                ensure!(
+                    reply.outcome != InstallOutcome::Verified
+                        || reply.artifact_sha256 == preview.artifact_sha256,
+                    "verified installation differs from the reviewed artifact"
+                );
+                Ok(reply)
+            });
+        let outcome = match &result {
+            Ok(reply) => serde_json::to_value(&reply.outcome).map_err(storage_error)?,
+            Err(_) => json!("unknown"),
+        };
+        app.journal
+            .lock()
+            .map_err(storage_error)?
+            .finish(i.ticket, &outcome)
+            .map_err(storage_error)?;
+        result.map(Json).map_err(|_| Code::SERVICE_UNAVAILABLE)
+    })
+    .await
+    .map_err(storage_error)?
 }
 type App = Arc<Manager>;
 async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
@@ -195,6 +348,7 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         auth: format!("Bearer {key}"),
         readers: Semaphore::new(2),
         discovery_readers: Semaphore::new(2),
+        install_readers: Arc::new(Semaphore::new(2)),
     });
     let router = Router::new()
         .route(
@@ -244,6 +398,19 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         .route("/api/fleet", get(inventory))
         .route("/api/hermes/{node}", get(discover_hermes))
         .route("/api/hermes/{node}/{root}/{profile}", get(review_hermes))
+        .route(
+            "/api/skillstore-install/{node}",
+            get(install_status).post(install_confirm),
+        )
+        .route(
+            "/api/skillstore-install/{node}/preview",
+            get(install_preview),
+        )
+        .route("/api/skillstore-install/{node}/latest", get(install_latest))
+        .route(
+            "/api/skillstore-install/{node}/receipts/{ticket}",
+            get(install_readback),
+        )
         .route("/api/act", axum::routing::post(act))
         .route("/api/history", get(history))
         .layer(DefaultBodyLimit::max(4096))

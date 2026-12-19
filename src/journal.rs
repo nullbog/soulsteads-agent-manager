@@ -1,6 +1,6 @@
 use crate::node::Action;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashSet, path::Path};
@@ -36,22 +36,59 @@ impl Journal {
         })
     }
     pub fn begin(&self, i: &Intent) -> Result<bool> {
-        self.reconcile_failed()?;
         let action = serde_json::to_value(i.action)?;
+        self.admit(
+            &i.node,
+            &i.id,
+            &i.revision,
+            action.as_str().unwrap(),
+            i.ticket,
+        )
+    }
+    pub fn begin_install(&self, node: &str, revision: &str, ticket: Uuid) -> Result<bool> {
+        self.admit(
+            node,
+            "skillstore-install",
+            revision,
+            "install_skillstore",
+            ticket,
+        )
+    }
+    fn admit(
+        &self,
+        node: &str,
+        id: &str,
+        revision: &str,
+        action: &str,
+        ticket: Uuid,
+    ) -> Result<bool> {
+        self.reconcile_failed()?;
         Ok(self.db.execute(
-            "INSERT OR IGNORE INTO activity VALUES (?,unixepoch(),?,?,?,?,'pending')",
-            params![
-                i.ticket.to_string(),
-                i.node,
-                i.id,
-                i.revision,
-                action.as_str()
-            ],
+            "INSERT OR IGNORE INTO activity SELECT ?,unixepoch(),?,?,?,?,'pending'
+             WHERE ? != 'install_skillstore' OR NOT EXISTS (
+                SELECT 1 FROM activity WHERE node=? AND action='install_skillstore' AND outcome='unknown'
+             )",
+            params![ticket.to_string(),node,id,revision,action,action,node],
         )? == 1)
+    }
+    pub fn latest_install(&self, node: &str) -> Result<Option<Value>> {
+        self.reconcile_failed()?;
+        Ok(self.db.query_row(
+            "SELECT ticket,outcome FROM activity WHERE node=? AND action='install_skillstore' ORDER BY rowid DESC LIMIT 1",
+            [node], |r| Ok(json!({"ticket":r.get::<_,String>(0)?,"outcome":r.get::<_,String>(1)?})),
+        ).optional()?)
+    }
+    pub fn verify_install(&self, node: &str, ticket: Uuid) -> Result<()> {
+        self.db.execute(
+            "UPDATE activity SET outcome='verified' WHERE node=? AND ticket=? AND action='install_skillstore' AND outcome IN ('pending','unknown')",
+            params![node,ticket.to_string()],
+        )?;
+        Ok(())
     }
     pub fn finish(&self, ticket: Uuid, outcome: &Value) -> Result<()> {
         let updated = self.db.execute(
-            "UPDATE activity SET outcome=? WHERE ticket=? AND outcome='pending'",
+            "UPDATE activity SET outcome=CASE WHEN outcome='pending' THEN ? ELSE outcome END
+             WHERE ticket=? AND (outcome='pending' OR (action='install_skillstore' AND outcome='verified'))",
             params![outcome.as_str(), ticket.to_string()],
         );
         if !matches!(&updated, Ok(1)) {
@@ -88,6 +125,40 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_unknown_requires_exact_owner_readback_and_no_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let ticket = Uuid::from_u128(7);
+        let later = Uuid::from_u128(8);
+        let revision = "a".repeat(64);
+        {
+            let j = Journal::open(root.path()).unwrap();
+            assert!(j.begin_install("node", &revision, ticket).unwrap());
+            assert!(!j.begin_install("node", &revision, later).unwrap());
+        }
+        let j = Journal::open(root.path()).unwrap();
+        assert_eq!(
+            j.latest_install("node").unwrap().unwrap()["outcome"],
+            "unknown"
+        );
+        assert!(!j.begin_install("node", &revision, later).unwrap());
+        j.verify_install("different-node", ticket).unwrap();
+        assert!(!j.begin_install("node", &revision, later).unwrap());
+        j.verify_install("node", ticket).unwrap();
+        assert_eq!(
+            j.latest_install("node").unwrap().unwrap()["outcome"],
+            "verified"
+        );
+        assert!(!j.begin_install("node", &revision, ticket).unwrap());
+        assert!(j.begin_install("node", &revision, later).unwrap());
+        j.verify_install("node", later).unwrap();
+        j.finish(later, &json!("unknown")).unwrap();
+        assert_eq!(
+            j.latest_install("node").unwrap().unwrap()["outcome"],
+            "verified"
+        );
+    }
 
     #[test]
     fn failed_receipts_recover_without_replay_or_clearing_active_receipts() {

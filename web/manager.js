@@ -69,6 +69,7 @@
   let policyDraft = null;
   let launchView = null;
   let setupDefaults = null;
+  let refreshSetup = null;
   let routeIndex = 0;
   let nextRoute = 0;
   const cap = (x) => x.charAt(0).toUpperCase() + x.slice(1);
@@ -219,6 +220,7 @@
     discovery = null;
     inspectedHermes = null;
     setupDefaults = null;
+    refreshSetup = null;
     $("discoveryResults").replaceChildren();
     $("overviewMetrics").replaceChildren();
     expand("menu", false);
@@ -284,7 +286,7 @@
     else discovery = null;
     inspectedHermes = null;
     $("time").textContent = "Updating inventory…";
-    if (!$("shell").hidden) render(tab === "Activity");
+    if (!$("shell").hidden) renderRefresh();
     const refreshSource = async (name) => {
       let entering = false;
       try {
@@ -348,12 +350,16 @@
     $("notice").textContent = [
       message, missing.length ? `Unavailable: ${missing.join(", ")}. Refresh to check again.` : "",
     ].filter(Boolean).join(" ");
-    render(tab === "Activity");
+    renderRefresh();
     if (receipt) {
       const current = document.activeElement;
       if (current.closest("details[data-ticket]")?.dataset.ticket === receipt.dataset.ticket)
         window.scrollBy(0, current.getBoundingClientRect().top - readingOffset);
     }
+  }
+  function renderRefresh() {
+    if (tab === "Setup" && refreshSetup?.()) return;
+    render(tab === "Activity");
   }
   function sorted(values) {
     return [...values].sort((a, b) => a.localeCompare(b));
@@ -888,6 +894,130 @@
     });
     focusContent();
   }
+  function setupSkillstore(out, initial = {}) {
+    const selectMachine = el("select");
+    const status = text("");
+    status.setAttribute("role", "status");
+    const details = el("div");
+    const controls = box("row");
+    const title = el("h2", "Install Skillstore");
+    out.append(title, text("Choose a machine whose owner approved an exact native artifact. Review installation before confirming."),
+      labelField(selectMachine, "Skillstore machine"), status, details, controls);
+    let generation = 0;
+    let choices = "";
+    let binding = "";
+    const outcomeText = {
+      ready: "Ready for owner review.",
+      verified: "Installation verified.",
+      refused: "The machine declined the request. Review the current owner policy.",
+      conflict: "Existing or changed local state requires owner review.",
+      unknown: "Outcome unconfirmed. Check this receipt before another installation.",
+      pending: "Installation is pending. Check this receipt for readback.",
+    };
+    async function operation(command, suffix = "", body) {
+      const node = selectMachine.value;
+      if (!node || !fleet.some((machine) => machine.id === node && machine.online)) return;
+      const request = ++generation;
+      const ownerSession = session;
+      const current = () => request === generation && session === ownerSession
+        && selectMachine.value === node && selectMachine.isConnected;
+      const base = `skillstore-install/${encodeURIComponent(node)}`;
+      details.replaceChildren();
+      controls.replaceChildren();
+      status.textContent = command === "confirm" ? "Installation requested…" : "Checking the selected machine…";
+      const [action] = await Promise.allSettled([api(base + suffix, body)]);
+      if (!current()) return;
+      const [latest] = await Promise.allSettled([api(base + "/latest")]);
+      if (!current()) return;
+      if ([action, latest].some((result) => result.reason?.message === "401")) {
+        logout("Access key not accepted.");
+        return;
+      }
+      const result = action.value;
+      const receipt = latest.value;
+      status.textContent = result
+        ? outcomeText[result.outcome] || "The machine did not return a known outcome."
+        : command === "confirm" ? outcomeText.unknown
+          : "Installation status unavailable. Check the connection, helper version and owner enrollment.";
+      if (command === "confirm" && action.reason?.message === "409")
+        status.textContent = "Confirmation was declined. Check the installation status and review again.";
+      if (command !== "confirm" && result?.outcome === "ready" &&
+          ["unknown", "pending"].includes(receipt?.outcome))
+        status.textContent = outcomeText[receipt.outcome];
+      if (result) {
+        const artifact = el("p");
+        artifact.append(el("strong", "Pinned artifact SHA-256 "), el("code", result.artifact_sha256));
+        details.append(artifact);
+        const facts = el("ul");
+        for (const [label, verified] of [
+          ["Pinned executable", result.executable_verified],
+          ["Private registry", result.registry_initialized],
+          ["User service definition", result.unit_present],
+        ]) facts.append(el("li", label + (verified ? " · Verified" : " · Unconfirmed")));
+        details.append(facts);
+      }
+      details.append(text("The installer leaves the service inactive. A unit definition does not verify a running service or a healthy registry."));
+      const ticket = result?.ticket || (command === "readback" ? suffix.split("/").pop() : null)
+        || (command === "confirm" && action.reason?.message !== "409" ? body.ticket : null)
+        || receipt?.ticket;
+      if (ticket) {
+        details.append(text(`Receipt: ${ticket}`));
+        controls.append(btn("Check installation receipt", () =>
+          operation("readback", `/receipts/${encodeURIComponent(ticket)}`)));
+      }
+      controls.append(btn("Check installation status", () => operation("status")));
+      if (result && latest.status === "fulfilled" &&
+          !["unknown", "pending"].includes(receipt?.outcome) && result.outcome === "ready") {
+        if (command === "preview" && /^[a-f0-9]{64}$/.test(result.revision || "")) {
+          details.append(text("Confirm creation of the pinned executable, private registry and inactive user service definition on " + node + "."));
+          controls.append(btn("Confirm installation", () => {
+            if (current()) operation("confirm", "", { revision: result.revision, ticket: crypto.randomUUID() });
+          }, "primary"));
+        } else controls.append(btn("Preview installation", () => operation("preview", "/preview")));
+      }
+      if (result?.unit_present)
+        details.append(text("If the user service is newly installed, reload the owner’s user service configuration locally and refresh here. Manager does not reload or enable user services."));
+      const exactUnit = serviceResource(fleet.find((entry) => entry.id === node));
+      if (exactUnit)
+        controls.append(btn("Inspect registered Skillstore service", () => inspectMachine(node, exactUnit.id)));
+      for (const button of controls.querySelectorAll("button")) button.type = "button";
+      controls.querySelector("button")?.focus({ preventScroll: true });
+    }
+    function serviceResource(machine) {
+      return machine?.resources.find((resource) =>
+        resource.kind === "skillstore" && resource.unit === "soulsteads-agent-skillstore.service");
+    }
+    function refreshMachines(node = selectMachine.value, ticket = "") {
+      const machine = fleet.find((entry) => entry.id === node);
+      const options = sorted(fleet.map((entry) => entry.id)).map((id) => {
+        const { transport } = fleet.find((entry) => entry.id === id);
+        return [id, transport];
+      });
+      const nextChoices = JSON.stringify(options);
+      if (choices !== nextChoices) {
+        selectMachine.replaceChildren(new Option("Choose a registered machine", ""), ...options.map(
+          ([id, transport]) => new Option(id + (transport === "ssh" ? " · SSH" : " · Local"), id)));
+        choices = nextChoices;
+        selectMachine.value = machine ? node : "";
+      }
+      const nextBinding = JSON.stringify([machine?.id, machine?.transport, machine?.online, serviceResource(machine)?.id]);
+      if (binding === nextBinding) return;
+      binding = nextBinding;
+      generation++;
+      const restoreFocus = controls.contains(document.activeElement);
+      details.replaceChildren();
+      controls.replaceChildren();
+      status.textContent = node && !machine?.online ? "Machine unavailable. Refresh its inventory before reviewing." : "";
+      if (restoreFocus) selectMachine.focus({ preventScroll: true });
+      if (machine?.online) {
+        if (ticket) void operation("readback", `/receipts/${encodeURIComponent(ticket)}`);
+        else void operation("status");
+      }
+    }
+    selectMachine.onchange = () => refreshMachines();
+    refreshMachines(initial.node, initial.ticket);
+    return refreshMachines;
+  }
   function fillNativeHermes(out, machine, resource) {
     const selected = nativeProfileIdentity(machine, resource);
     out.replaceChildren();
@@ -1263,6 +1393,7 @@
     }, "No matching resources reported for this ID.");
   }
   function activityRecovery(details, receipt) {
+    if (receipt.action === "install_skillstore") return;
     const m = loading.has("fleet") ? null : fleet.find((m) => m.id === receipt.node);
     const r = m?.resources.find((r) => r.id === receipt.id);
     const next = loading.has("apps")
@@ -1282,7 +1413,13 @@
   }
   function receiptCard(receipt) {
     const { action, node, id, outcome, revision, ticket, time } = receipt;
-    const inspect = btn("Inspect current target", () => inspectMachine(node, id), "inspect");
+    const isInstall = action === "install_skillstore";
+    const inspect = btn(isInstall ? "Open Skillstore installation" : "Inspect current target", () => {
+      if (isInstall) {
+        navigate("Setup", () => { setupDefaults = { skillstore: { node, ticket } }; });
+        focusContent();
+      } else inspectMachine(node, id);
+    }, "inspect");
     inspect.dataset.inspectTarget = "";
     const details = el("details");
     details.dataset.ticket = ticket;
@@ -1303,12 +1440,13 @@
     });
     return box("card event",
       box("row",
-        el("strong", `${cap(action)} · ${node} / ${id}`),
+        el("strong", isInstall ? `Install Skillstore · ${node}` : `${cap(action)} · ${node} / ${id}`),
         badge(cap(outcome), ["verified", "passed"].includes(outcome) ? "good"
           : ["failed", "refused"].includes(outcome) ? "bad" : "warn"),
       ),
       el("small", new Date(time * 1000).toLocaleString()),
-      outcome === "unknown"
+      isInstall ? text("Use the owner-machine receipt to verify installation. Service readiness is separate.")
+      : outcome === "unknown"
         ? text("Inspect the current target and owning application before retrying.")
         : outcome === "verified" ? text("Unit state verified. Check the owning application for readiness.") : "",
       details,
@@ -1360,6 +1498,7 @@
   }
   function render(preserveReading = false) {
     if ($("shell").hidden) return;
+    refreshSetup = null;
     const agentInspection = tab === "Agents" && inspectedAgent,
       machineInspection = tab === "Machines" && inspectedMachine,
       group = $("group").value,
@@ -1412,7 +1551,7 @@
     syncDiscovery(host);
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
-      setupGuide(out, names, setupDefaults, checkHermesHelper, viewMessagingServices);
+      refreshSetup = setupGuide(out, names, setupDefaults, checkHermesHelper, viewMessagingServices, setupSkillstore);
       setupDefaults = null;
       return;
     }

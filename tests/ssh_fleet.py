@@ -335,6 +335,9 @@ def exercise_hermes(root):
     require([name for _, name in socket.if_nameindex()] == ["lo"],
             "expected isolated loopback-only network")
     require(os.geteuid() != 0 and Path.home() == root / "home", "expected disposable non-root HOME")
+    if "MANAGER_SKILLSTORE_ARTIFACT" in os.environ:
+        require(Path("/").stat().st_uid == os.geteuid() and Path("/").stat().st_mode & 0o022 == 0,
+                "expected an owner-controlled namespace root for installation")
     old_manager = binary("OLD_MANAGER_BIN")
     manager, cli, sshd = binary("MANAGER_BIN"), binary("SOULSTEADS_BIN"), tool("sshd")
     port, token, correct_pin, wrong_pin = configure(root, manager, cli, old_manager)
@@ -342,14 +345,27 @@ def exercise_hermes(root):
     shutil.copyfile(root / "known_hosts", root / "wrong_hosts")
     correct_pin()
     shutil.copyfile(root / "known_hosts", root / "right_hosts")
-    with ssh_server(sshd, root, port), manager_server(manager, root) as url:
-        output = subprocess.run(
-            [binary("HERMES_NODE_BIN"), Path(__file__).with_name("hermes_ssh.cjs"), root, url],
-            timeout=75, check=False,
-        )
-        require(output.returncode == 0, "Hermes browser verification failed")
-        require(not (root / "native-invocations").exists()
-                and api(url, token, "history") == [], "preview dispatched an action")
+    with ssh_server(sshd, root, port):
+        with manager_server(manager, root) as url:
+            output = subprocess.run(
+                [binary("HERMES_NODE_BIN"), Path(__file__).with_name("hermes_ssh.cjs"), root, url],
+                timeout=75, check=False,
+            )
+            require(output.returncode == 0, "browser verification failed")
+            history = api(url, token, "history")
+            require(not (root / "native-invocations").exists(), "preview dispatched a native Home action")
+        if "MANAGER_SKILLSTORE_ARTIFACT" in os.environ:
+            require(len(history) == 1 and history[0]["action"] == "install_skillstore"
+                    and history[0]["outcome"] == "verified", "wrong Skillstore install receipt")
+            node, ticket = history[0]["node"], history[0]["ticket"]
+            with manager_server(manager, root) as url:
+                require(api(url, token, "history") == history, "incorrect Skillstore Activity after restart")
+                receipt = api(url, token, f"skillstore-install/{node}/receipts/{ticket}")
+                require(receipt["node"] == node and receipt["ticket"] == ticket
+                        and receipt["outcome"] == "verified", "wrong Skillstore owner receipt after restart")
+            print("PASS: exact Skillstore Activity and machine receipt recovered after Manager restart")
+        else:
+            require(history == [], "preview dispatched an action")
     verify_workers_stopped()
 
 
@@ -378,14 +394,26 @@ def run_isolated():
             for name in ("CHROMIUM", "HERMES_NODE_BIN", "MANAGER_BROWSER", "NODE_PATH",
                          "OLD_MANAGER_BIN", "PLAYWRIGHT_BROWSERS_PATH"):
                 env[name] = os.environ[name]
-        # Mount the work area under namespace-owned /mnt: Home checks every
-        # ancestor owner, and original host root mounts appear unmapped here.
-        args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session",
-                "--ro-bind", "/", "/", "--tmpfs", "/mnt", "--bind", root, SANDBOX,
+            if "MANAGER_SKILLSTORE_ARTIFACT" in os.environ:
+                env["MANAGER_SKILLSTORE_ARTIFACT"] = binary("MANAGER_SKILLSTORE_ARTIFACT")
+                env["MANAGER_SKILLSTORE_TARGET"] = os.environ.get("MANAGER_SKILLSTORE_TARGET", "remote")
+        args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session"]
+        if "MANAGER_SKILLSTORE_ARTIFACT" in env:
+            # Host root is unmapped to the disposable UID. Use a namespace-owned
+            # root for the E1 owner checks and keep browser dependencies read-only.
+            args.extend(["--tmpfs", "/"])
+            for directory in ("/usr", "/etc", "/var", "/opt", "/home", "/sys", "/srv"):
+                if Path(directory).is_dir():
+                    args.extend(["--ro-bind", directory, directory])
+            for link in ("/bin", "/sbin", "/lib", "/lib64"):
+                args.extend(["--symlink", os.readlink(link), link])
+        else:
+            args.extend(["--ro-bind", "/", "/"])
+        args.extend(["--tmpfs", "/mnt", "--bind", root, SANDBOX,
                 "--proc", "/proc", "--dev", "/dev",
                 "--tmpfs", "/etc/ssh", "--tmpfs", "/run", "--dir", "/run/sshd",
                 "--ro-bind", root / "passwd", "/etc/passwd", "--ro-bind", root / "group", "/etc/group",
-                "--chdir", SANDBOX, "--clearenv"]
+                "--chdir", SANDBOX, "--clearenv"])
         for key, value in env.items():
             args.extend(["--setenv", key, str(value)])
         mode = "--hermes" if browser_mode else "--inside"

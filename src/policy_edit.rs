@@ -55,6 +55,10 @@ struct Location {
 
 impl Location {
     fn open(path: &Path) -> Result<Self> {
+        Self::physical(path, false)
+    }
+
+    fn physical(path: &Path, enforce_ancestors: bool) -> Result<Self> {
         let lexical: std::path::PathBuf = path.components().collect();
         ensure!(
             path.is_absolute() && lexical.as_os_str() == path.as_os_str(),
@@ -70,6 +74,15 @@ impl Location {
             };
             dir = openat(&dir, part, flags, Mode::empty())
                 .context("directory is inaccessible or aliased")?;
+            if enforce_ancestors {
+                let stat = fstat(&dir)?;
+                ensure!(
+                    (stat.st_uid == 0 || stat.st_uid == owner_uid())
+                        && (stat.st_mode & 0o022 == 0
+                            || (stat.st_uid == 0 && stat.st_mode & 0o1000 != 0)),
+                    "unsafe policy directory"
+                );
+            }
         }
         let stat = fstat(&dir)?;
         ensure!(
@@ -80,13 +93,21 @@ impl Location {
     }
 
     fn read(&self) -> Result<(Stat, String)> {
-        let file = File::from(openat(
+        let file = self.open_policy()?;
+        self.read_file(&file)
+    }
+
+    fn open_policy(&self) -> Result<File> {
+        Ok(File::from(openat(
             &self.dir,
             &self.name,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
-        )?);
-        let stat = fstat(&file)?;
+        )?))
+    }
+
+    fn read_file(&self, file: &File) -> Result<(Stat, String)> {
+        let stat = fstat(file)?;
         ensure!(
             FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
                 && stat.st_uid == owner_uid()
@@ -95,15 +116,14 @@ impl Location {
             "use a private owner-owned regular policy file without aliases"
         );
         let mut text = String::new();
-        (&file)
-            .take(MAX_POLICY + 1)
+        file.take(MAX_POLICY + 1)
             .read_to_string(&mut text)
             .context("read UTF-8 policy")?;
         ensure!(
             text.len() as u64 <= MAX_POLICY,
             "policy exceeds staging size limit"
         );
-        let after = fstat(&file)?;
+        let after = fstat(file)?;
         ensure!(
             unchanged(&stat, &after)
                 && unchanged(
@@ -114,6 +134,28 @@ impl Location {
         );
         Ok((stat, text))
     }
+}
+
+pub(crate) fn with_install_policy<T>(
+    path: &Path,
+    lock: bool,
+    operation: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    let location = Location::physical(path, true)?;
+    let file = location.open_policy()?;
+    if lock {
+        file.try_lock()?;
+    }
+    let (stat, text) = location.read_file(&file)?;
+    let active = Location::physical(path, true)?;
+    ensure!(
+        unchanged(
+            &stat,
+            &statat(&active.dir, &active.name, AtFlags::SYMLINK_NOFOLLOW)?
+        ),
+        "policy changed during read"
+    );
+    operation(&text)
 }
 
 fn unchanged(a: &Stat, b: &Stat) -> bool {

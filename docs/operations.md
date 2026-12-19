@@ -169,6 +169,30 @@ unit = "soulsteads-workboard.service"
 
 Register a shared gateway once with all affected profiles. Do not add a second entry if the planner already included it. Nothing is automatically enrolled or enabled. To allow changes, follow the [node policy precautions](#node-helper) and explicitly grant `control = true` for each intended daemon. The UI offers Start for inactive or failed units without a main PID, or Stop and Restart for confirmed running units. Check affected agents and child processes before confirming. Refresh after an uncertain outcome; do not retry blindly. A unit restart does not guarantee that sessions or connections recovered.
 
+### Install and manage Skillstore
+
+On a selected Linux machine, the owner can opt in to **Setup → Install Skillstore** for a trusted, pre-staged native Skillstore executable. Verify the release locally, extract the expected executable into an owner-controlled private directory and record its SHA-256. Use the expected binary for that platform. Manager does not download an artifact, install a system package, or choose an executable from browser input.
+
+Append the optional capability to the active owner-private node policy. Use physical paths without symlinks through owner-controlled directories. The source executable and a mode-0700 receipt directory must already exist. Provide mode-0700 parent directories for the unused installed executable and registry destinations. The node helper uses the service owner's HOME and XDG configuration to place the fixed user unit. Grant and inspect service controls separately through the registered Skillstore resource.
+
+```toml
+[skillstore_install]
+artifact = "/home/operator/.local/skillstore-owner/staged/soulsteads-skillstore"
+artifact_sha256 = "REPLACE_WITH_64_LOWERCASE_HEXADECIMAL_DIGITS"
+executable = "/home/operator/.local/skillstore-owner/install/soulsteads-skillstore"
+registry = "/home/operator/.local/skillstore-owner/registry"
+reviewer = "team-reviewer"
+state = "/home/operator/.local/skillstore-owner/receipts"
+```
+
+Update an older helper before adding this capability. The existing policy continues to support ordinary inventory without the new enrollment. On an attached SSH machine, prepare the policy and fixed helper in that machine's owner account.
+
+Select the enrolled machine and preview the installation. Compare the shown artifact digest to your approved pin, then confirm creation of the executable, private registry and inactive service definition. The preview is read-only. The operation uses the machine owner's existing authority without collecting credentials.
+
+After installation, verify the exact user service and check its state independently. If systemd has not recognized the new unit, the owner can run `systemctl --user daemon-reload` in their existing authorized terminal, then refresh. Manager does not enable or reload the service. Use the existing registered `kind = "skillstore"` resource for `soulsteads-agent-skillstore.service`. With an explicit `control = true` grant, its normal Start, Stop or Restart confirmation applies. A running user unit or open loopback port does not establish authenticated registry readiness. Validate your registry through Skillstore's existing owner-approved access.
+
+For an unconfirmed installation, use **Check installation receipt** with the exact ticket shown in Setup or Activity. Readback does not replay the request and never overwrites existing files. If the owning machine cannot resolve the ticket, inspect its private state before any further changes. Existing or partial conflicting files require owner review.
+
 ### Additional machines
 
 Install the same Manager version on the remote machine, built for that host. Give a dedicated SSH key access only to the helper under the account that owns the services. Example prefix for its `authorized_keys` entry (follow with that key's public part):

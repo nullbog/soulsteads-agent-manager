@@ -1,6 +1,6 @@
 "use strict";
 // Plans stay in the operator's browser. No SSH destination, path or command is sent to the API.
-function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessaging) {
+function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessaging, skillstoreInstaller) {
   const tasks = {
     register: "Register machine or component",
     hermes: "Add a Hermes profile",
@@ -11,6 +11,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
     restore: "Restore a backup",
     move: "Move or relocate an Agent Home",
     launch: "Review launch choices",
+    skillstore: "Install Skillstore",
   };
   const registration = { new: "New machine", existing: "Existing machine" };
   const fields = {
@@ -57,6 +58,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
     ],
   };
   const layout = {
+    skillstore: [],
     launch: [],
     create: ["name", "runtime", "dest", "cli"],
     import: ["source", "profile", "name", "runtime", "dest", "cli"],
@@ -93,15 +95,15 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
   retry.type = "button";
   capability.append(status, retry);
   form.append(heading, inputs, submit, plan);
-  out.append(
-    element(
-      "p",
-      "Generate an operator checklist. Nothing runs automatically. Use trusted, private directories. Never paste secrets here.",
-    ),
-    form,
+  const introduction = element(
+    "p",
+    "Generate an operator checklist. Nothing runs automatically. Use trusted, private directories. Never paste secrets here.",
   );
+  out.append(introduction, form);
   let helperCheck = 0;
   let namedFor = "";
+  let refreshInstaller = null;
+  let installDefaults = defaults?.skillstore;
   function clearPlan() {
     const invalid = form.querySelector('[aria-invalid="true"]');
     if (invalid) {
@@ -158,8 +160,15 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
     ++helperCheck;
     namedFor = "";
     clearPlan();
+    refreshInstaller = null;
     inputs.replaceChildren();
-    submit.hidden = task.value === "launch";
+    introduction.hidden = task.value === "skillstore";
+    submit.hidden = ["launch", "skillstore"].includes(task.value);
+    if (task.value === "skillstore") {
+      refreshInstaller = skillstoreInstaller(plan, installDefaults);
+      installDefaults = undefined;
+      return;
+    }
     if (task.value === "launch") {
       for (const [name, description, command] of [
         ["Native terminal", "Use the installed client with its existing account, configuration and session state. Agent Home's native wrapper supports codex, opencode and pi. For Hermes, inspect the exact registered profile and verify its owner root with the Hermes CLI.", "soulsteads run-native CLIENT"],
@@ -215,15 +224,16 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
   }
   task.onchange = reset;
   if (defaults?.kind === "hermes") task.value = "hermes";
+  if (defaults?.skillstore) task.value = "skillstore";
   reset();
   form.oninput = (event) => {
-    if (task.value === "launch") return;
+    if (["launch", "skillstore"].includes(task.value)) return;
     clearPlan();
     if (task.value === "hermes" && event.target.name === "node") checkHelper();
   };
   form.onsubmit = (e) => {
     e.preventDefault();
-    if (task.value === "launch") return;
+    if (["launch", "skillstore"].includes(task.value)) return;
     clearPlan();
     const v = Object.fromEntries(new FormData(form)),
       mode = task.value;
@@ -483,5 +493,10 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
       "Read the native verification report, including warnings. Check absolute paths, model sign-in, memory, permissions, MCP, skills and a private test turn. Stop old owners before switching routing or schedules. Register the new location and retain the old one for rollback.",
       verify,
     );
+  };
+  return () => {
+    if (!refreshInstaller) return false;
+    refreshInstaller();
+    return true;
   };
 }

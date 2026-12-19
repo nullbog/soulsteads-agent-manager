@@ -3,6 +3,7 @@ mod journal;
 mod node;
 mod policy_edit;
 mod recovery;
+mod skillstore_install;
 mod transport;
 mod web;
 use anyhow::{Result, ensure};
@@ -128,10 +129,14 @@ async fn main() -> Result<()> {
             ensure!(bytes.len() <= 4096, "request too large");
             let request =
                 serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid request"))?;
-            let json = if let node::Request::DiscoverHermes { node, review } = request {
-                serde_json::to_string(&node::discover_hermes(&config, &node, review.as_ref())?)?
-            } else {
-                serde_json::to_string(&node::dispatch(&config, request).await?)?
+            let json = match request {
+                node::Request::DiscoverHermes { node, review } => {
+                    serde_json::to_string(&node::discover_hermes(&config, &node, review.as_ref())?)?
+                }
+                node::Request::SkillstoreInstall { node, request } => {
+                    serde_json::to_string(&node::skillstore_install(&config, &node, request)?)?
+                }
+                request => serde_json::to_string(&node::dispatch(&config, request).await?)?,
             };
             println!("{json}");
         }

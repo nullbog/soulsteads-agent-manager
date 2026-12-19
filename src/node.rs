@@ -1,4 +1,5 @@
 use crate::hermes::{self, Discovery, Root};
+use crate::skillstore_install::{self, InstallPolicy, Operation as InstallOperation};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +24,7 @@ struct Policy {
     resource: Vec<Resource>,
     #[serde(default)]
     hermes_root: Vec<Root>,
+    skillstore_install: Option<InstallPolicy>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +64,10 @@ pub enum Request {
         node: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         review: Option<hermes::Review>,
+    },
+    SkillstoreInstall {
+        node: String,
+        request: InstallOperation,
     },
     Act {
         node: String,
@@ -444,6 +450,9 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
         "invalid node"
     );
     hermes::validate_roots(&policy.hermes_root)?;
+    if let Some(install) = &policy.skillstore_install {
+        skillstore_install::validate(install)?;
+    }
     let mut ids = HashSet::new();
     let mut units = HashSet::new();
     for r in &policy.resource {
@@ -498,6 +507,25 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn skillstore_install(
+    file: &Path,
+    node: &str,
+    request: InstallOperation,
+) -> Result<skillstore_install::Reply> {
+    crate::policy_edit::with_install_policy(
+        file,
+        matches!(request, InstallOperation::Confirm { .. }),
+        |text| {
+            let policy = parse_policy(text, node)?;
+            let install = policy
+                .skillstore_install
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Skillstore installation is not enrolled"))?;
+            skillstore_install::dispatch(node, install, request)
+        },
+    )
+}
+
 async fn inventory_probes<T, F>(probes: impl IntoIterator<Item = F>) -> Result<Vec<T>>
 where
     F: Future<Output = T> + Send + 'static,
@@ -532,7 +560,9 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
     handle.read_to_string(&mut text)?;
     let node = match &request {
         Request::Inventory { node } | Request::Act { node, .. } => node.clone(),
-        Request::DiscoverHermes { .. } => anyhow::bail!("expected an inventory or service request"),
+        Request::DiscoverHermes { .. } | Request::SkillstoreInstall { .. } => {
+            anyhow::bail!("expected an inventory or service request")
+        }
     };
     let policy = parse_policy(&text, &node)?;
     let mut resources = Vec::new();
@@ -546,7 +576,7 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
             }))
             .await?;
         }
-        Request::DiscoverHermes { .. } => unreachable!(),
+        Request::DiscoverHermes { .. } | Request::SkillstoreInstall { .. } => unreachable!(),
         Request::Act {
             id,
             action,
