@@ -916,6 +916,16 @@ dialog h2 {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.launch-choices details {
+  padding: 10px 0;
+}
+.launch-choice-body {
+  margin-top: 8px;
+}
+.launch-choice-body p,
+.launch-choice-body pre {
+  margin-block: 8px;
+}
 .profile-impact {
   margin-block: 12px;
   overflow-wrap: anywhere;

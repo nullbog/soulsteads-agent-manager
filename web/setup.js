@@ -1,6 +1,6 @@
 "use strict";
 // Plans stay in the operator's browser. No SSH destination, path or command is sent to the API.
-function setupGuide(out, products, defaults = null, checkHermesHelper) {
+function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessaging) {
   const tasks = {
     register: "Register machine or component",
     hermes: "Add a Hermes profile",
@@ -10,6 +10,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
     backup: "Back up an Agent Home",
     restore: "Restore a backup",
     move: "Move or relocate an Agent Home",
+    launch: "Review launch choices",
   };
   const registration = { new: "New machine", existing: "Existing machine" };
   const fields = {
@@ -56,6 +57,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
     ],
   };
   const layout = {
+    launch: [],
     create: ["name", "runtime", "dest", "cli"],
     import: ["source", "profile", "name", "runtime", "dest", "cli"],
     openclaw: ["workspace", "name", "runtime", "dest", "cli"],
@@ -157,6 +159,22 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
     namedFor = "";
     clearPlan();
     inputs.replaceChildren();
+    submit.hidden = task.value === "launch";
+    if (task.value === "launch") {
+      for (const [name, description, command] of [
+        ["Native terminal", "Use the installed client with its existing account, configuration and session state. Agent Home's native wrapper supports codex, opencode and pi. For Hermes, inspect the exact registered profile and verify its owner root with the Hermes CLI.", "soulsteads run-native CLIENT"],
+        ["Direct chat", "Open an application registered to a Messaging resource, sign in separately and choose its configured agent. A Hermes or Home observation by itself does not identify its chat.", null],
+        ["Home-managed profile", "Select an existing Agent Home and preview its managed configuration. A reviewed Hermes-to-Codex launch uses the separate run-hermes workflow and starts a fresh session.", 'soulsteads run "$home" --dry-run'],
+      ]) {
+        plan.append(element("h2", name), element("p", description));
+        if (command) plan.append(element("pre", command));
+      }
+      const access = element("button", "View Messaging services");
+      access.type = "button";
+      access.onclick = () => viewMessaging();
+      plan.append(access);
+      return;
+    }
     function field(name) {
       const [title, initial] = fields[name];
       const label = element("label", title);
@@ -199,11 +217,13 @@ function setupGuide(out, products, defaults = null, checkHermesHelper) {
   if (defaults?.kind === "hermes") task.value = "hermes";
   reset();
   form.oninput = (event) => {
+    if (task.value === "launch") return;
     clearPlan();
     if (task.value === "hermes" && event.target.name === "node") checkHelper();
   };
   form.onsubmit = (e) => {
     e.preventDefault();
+    if (task.value === "launch") return;
     clearPlan();
     const v = Object.fromEntries(new FormData(form)),
       mode = task.value;

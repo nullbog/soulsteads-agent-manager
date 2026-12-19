@@ -6,6 +6,7 @@ const { randomBytes } = require("node:crypto");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const { createServer } = require("node:http");
+const { messagingIngress } = require("./messaging_ingress.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
@@ -38,7 +39,7 @@ async function stop(manager) {
   }
 }
 
-async function withFleet(run, { scale = false } = {}) {
+async function withFleet(run, { scale = false, messagingBin = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sam-agents-"));
   const cwd = process.cwd();
   const key = randomBytes(32).toString("hex");
@@ -62,7 +63,7 @@ async function withFleet(run, { scale = false } = {}) {
   const app = createServer((_req, res) =>
     res.end("Synthetic native application"),
   );
-  let manager, browser;
+  let manager, browser, messaging, ingress;
   try {
     app.listen(0, "127.0.0.1");
     await once(app, "listening");
@@ -72,6 +73,44 @@ async function withFleet(run, { scale = false } = {}) {
     await once(closed, "listening");
     const closedPort = closed.address().port;
     await new Promise((resolve) => closed.close(resolve));
+    const tls = Boolean(messagingBin && process.env.MANAGER_MESSAGING_NGINX);
+    const messagingUrl = messagingBin ? `${tls ? "https" : "http"}://127.0.0.1:${closedPort}/` : appUrl;
+    let messagingKey;
+    if (messagingBin) {
+      const work = path.join(root, "workspace");
+      const state = path.join(root, "messaging-state");
+      for (const dir of [work, state, path.join(state, "research"), path.join(state, "build")])
+        fs.mkdirSync(dir, { mode: 0o700 });
+      const manifest = path.join(root, "messaging.json");
+      const witness = path.join(root, "backend-invoked");
+      const backend = path.join(root, "unwanted-backend");
+      write("unwanted-backend", `#!/bin/sh\n: > "${witness}"\nexit 3\n`);
+      fs.chmodSync(backend, 0o700);
+      write("messaging.json", JSON.stringify({
+        stateDir: state,
+        agents: ["research", "build"].map((id) => ({ id, config: { acp: { command: backend, args: [] } } })),
+        privateWorkspace: {
+          directory: work, owner: "fixture", origin: messagingUrl.slice(0, -1),
+          browserLogin: true, agents: ["research", "build"],
+        },
+      }));
+      const env = { HOME: root, PATH: "/usr/bin:/bin", TOKIO_WORKER_THREADS: "2" };
+      messagingKey = execFileSync(messagingBin, ["workspace", "issue-key", "--directory", work], {
+        cwd: root, env, encoding: "utf8",
+      }).trim();
+      execFileSync(messagingBin, ["--check-config", "--config", manifest], { cwd: root, env });
+      messaging = spawn(messagingBin, ["--serve", "--config", manifest],
+        { cwd: root, env, stdio: "ignore" });
+      if (tls) ingress = messagingIngress(root, work, closedPort, process.env.MANAGER_MESSAGING_NGINX, env);
+      for (let attempt = 0; attempt < 40; attempt++) {
+        try {
+          if (ingress ? await ingress.ready() : (await fetch(messagingUrl + "login")).ok) break;
+        } catch {}
+        assert(messaging.exitCode === null && (!ingress || ingress.child.exitCode === null) && attempt < 39,
+          "Messaging fixture did not start");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
     const present = path.join(root, "present");
     const missing = path.join(root, "missing");
     const unreadable = path.join(root, "unsupported-marker");
@@ -115,7 +154,7 @@ async function withFleet(run, { scale = false } = {}) {
         agents: ["ghost"],
       },
       { id: "home-atlas", kind: "home", path: present, agents: ["atlas"] },
-      support("chat", "messaging", ["atlas"]),
+      support("chat", "messaging", ["atlas"], messagingBin ? closedPort : port),
       support("model-router", "router", ["atlas"]),
       support("atlas-similar", "messaging", ["atlas-test"]),
       ...Array.from({ length: scale ? 62 : 0 }, (_, i) => ({
@@ -144,7 +183,7 @@ async function withFleet(run, { scale = false } = {}) {
             `[[machine]]\nid = "${id}"\ngroup = "${id === "east" || id === "offline" ? "production" : "lab"}"\nlocal = ${JSON.stringify(path.join(root, id + ".toml"))}`,
         )
         .concat(
-          `[[app]]\nnode = "east"\nresource = "chat"\nname = "Atlas Chat"\nurl = "${appUrl}"\nembed = true`,
+          `[[app]]\nnode = "east"\nresource = "chat"\nname = "Atlas Chat"\nurl = "${messagingUrl}"\nembed = ${!messagingBin}`,
         )
         .join("\n"),
     );
@@ -179,12 +218,13 @@ async function withFleet(run, { scale = false } = {}) {
     });
     const page = await browser.newPage({
       viewport: { width: 360, height: 760 },
+      ignoreHTTPSErrors: tls,
     });
     page.setDefaultTimeout(4000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error));
     await page.route("**/*", (route) =>
-      [url, new URL(appUrl).origin].includes(
+      [url, new URL(appUrl).origin, new URL(messagingUrl).origin].includes(
         new URL(route.request().url()).origin,
       )
         ? route.continue()
@@ -259,6 +299,8 @@ async function withFleet(run, { scale = false } = {}) {
       loseWestPolicy,
       updateChat,
       fixtureRoot: root,
+      messagingUrl,
+      messagingKey,
       write,
       validatePolicy: (node) => execFileSync(bin, ["check-policy", node, path.join(root, node + ".toml")], { encoding: "utf8" }),
       signIn: async () => {
@@ -274,7 +316,7 @@ async function withFleet(run, { scale = false } = {}) {
       if (browser) await browser.close();
     } finally {
       try {
-        if (manager) await stop(manager);
+        for (const child of [manager, ingress?.child, messaging].filter(Boolean)) await stop(child);
       } finally {
         await new Promise((resolve) => app.close(resolve));
         process.chdir(cwd);
@@ -1145,7 +1187,7 @@ test(
       await owner().waitFor();
       await prepare().press("Enter");
       assert(await content.getByText("Review these application bindings before removal: Owner application.", { exact: true }).isVisible());
-      const command = () => content.locator(".profile-services pre").textContent();
+      const command = () => content.locator(".profile-services:not(.launch-choices) pre").textContent();
       function activate(recipe) {
         const before = fs.readFileSync(source, "utf8");
         const env = { ...process.env, PATH: path.dirname(process.env.MANAGER_BIN) + ":" + process.env.PATH };
@@ -1207,7 +1249,7 @@ test(
       await page.setViewportSize({ width: 320, height: 740 });
       await noOverflow();
       if (process.env.MANAGER_D2_SCREENSHOT)
-        await content.locator(".profile-services").last().screenshot({ path: process.env.MANAGER_D2_SCREENSHOT });
+        await content.locator(".profile-services:not(.launch-choices)").last().screenshot({ path: process.env.MANAGER_D2_SCREENSHOT });
       activate(await command());
       await refresh();
       assert(await content.getByText("This resource is absent from the current inventory.", { exact: true }).isVisible());
@@ -1247,7 +1289,7 @@ test(
       await inspect("east");
       assert(await remove().isDisabled());
       assert(await content.getByText("This is the machine's only registered resource.", { exact: false }).isVisible());
-      assert.doesNotMatch(await content.locator(".profile-services pre").textContent(), /--remove/);
+      assert.doesNotMatch(await content.locator(".profile-services:not(.launch-choices) pre").textContent(), /--remove/);
       await name().fill("East private draft");
       await page.getByRole("button", { name: "Back to results", exact: true }).press("Enter");
       await inspect("west");
@@ -1258,7 +1300,194 @@ test(
       await refresh();
       assert(await remove().isEnabled());
       await content.getByRole("combobox", { name: "Registration change", exact: true }).selectOption("remove");
-      assert.match(await content.locator(".profile-services pre").textContent(), /stage-hermes-registration west "\$policy" same .*--remove/);
+      assert.match(await content.locator(".profile-services:not(.launch-choices) pre").textContent(), /stage-hermes-registration west "\$policy" same .*--remove/);
+    });
+  },
+);
+
+test(
+  "Launch choices keep exact Messaging sign-in separate from owner terminal recipes",
+  { timeout: 35000 },
+  async () => {
+    const messagingBin = process.env.MANAGER_MESSAGING_BIN || null;
+    await withFleet(async ({ page, click, content, noOverflow, showFilters, fixtureRoot, messagingUrl, messagingKey, read }) => {
+      const writes = [];
+      page.on("request", (request) => { if (request.method() === "POST") writes.push(request.url()); });
+      const region = () => content.getByRole("region", { name: "Launch choices", exact: true });
+      const choice = (name) => region().getByText(name, { exact: true });
+      await page.setViewportSize({ width: 320, height: 740 });
+      await click("Setup");
+      await page.getByLabel("Task").selectOption("launch");
+      assert(await content.getByRole("heading", { name: "Native terminal" }).isVisible());
+      assert(await content.getByRole("heading", { name: "Direct chat" }).isVisible());
+      assert(await content.getByRole("heading", { name: "Home-managed profile" }).isVisible());
+      await click("View Messaging services");
+      await page.getByRole("button", { name: "Inspect resource east / chat", exact: true }).press("Enter");
+      assert(await region().getByText("east / chat", { exact: true }).isVisible());
+      await choice("Direct chat").press("Enter");
+      if (messagingKey) {
+        const popupReady = page.waitForEvent("popup");
+        await region().getByRole("link", { name: /^Open Atlas Chat/ }).press("Enter");
+        const popup = await popupReady;
+        assert.equal(new URL(popup.url()).origin, new URL(messagingUrl).origin);
+        assert.notEqual(new URL(page.url()).origin, new URL(messagingUrl).origin);
+        await popup.getByLabel("Workspace access key", { exact: true }).waitFor();
+        assert(await popup.getByRole("heading", { name: "Sign in", exact: true }).isVisible());
+        // The HTTP fixture can verify navigation and login presentation. Some engines
+        // correctly reject the owner's Secure session cookie over loopback HTTP.
+        if (new URL(messagingUrl).protocol === "https:") {
+          // Set the viewport on the loaded login page. The sign-in redirect
+          // replaces its execution context before the authenticated page renders.
+          await popup.setViewportSize({ width: 320, height: 740 });
+          await popup.getByLabel("Workspace access key", { exact: true }).fill(messagingKey);
+          const signed = popup.waitForResponse((response) =>
+            new URL(response.url()).pathname === "/login" && response.request().method() === "POST");
+          await popup.getByRole("button", { name: "Sign in", exact: true }).click();
+          assert.equal((await signed).status(), 303);
+          const agents = popup.getByRole("button", { name: "Agents", exact: true });
+          const research = popup.getByRole("button", { name: "research", exact: true });
+          try {
+            await agents.or(research).first().waitFor({ timeout: 6500 });
+          } catch (error) {
+            error.message += ` (Messaging path: ${new URL(popup.url()).pathname}, title: ${await popup.title()})`;
+            throw error;
+          }
+          if (!(await research.isVisible())) await agents.click();
+          await research.waitFor();
+          assert.deepEqual(await popup.evaluate(() => [innerWidth, innerHeight]), [320, 740]);
+          await popup.getByRole("button", { name: "build", exact: true }).press("Enter");
+          await popup.locator("#detail-heading").getByText("build", { exact: true }).waitFor();
+          const chat = await popup.request.get(messagingUrl + "api/agents/build/chat");
+          assert.equal(chat.status(), 200);
+          assert.equal((await chat.json()).id, null);
+          const cookies = (await popup.context().cookies(messagingUrl))
+            .map(({ secure, httpOnly, sameSite }) => ({ secure, httpOnly, sameSite }));
+          assert(cookies.some((cookie) =>
+            cookie.secure && cookie.httpOnly && cookie.sameSite === "Strict"));
+          assert(!fs.existsSync(path.join(fixtureRoot, "backend-invoked")));
+        }
+        await popup.close();
+        // The opener is the only live page after closing the separate Workspace tab.
+        // Avoid the browser driver's platform-specific window activation RPC.
+        assert.deepEqual(page.context().pages(), [page]);
+        assert(await region().getByText("east / chat", { exact: true }).isVisible());
+        assert(await region().getByText("Direct chat", { exact: true }).evaluate((summary) => summary.parentElement.open));
+      } else {
+        assert(await region().getByRole("link", { name: /^Open Atlas Chat/ }).isVisible());
+      }
+      await choice("Native terminal").press("Enter");
+      assert(await region().getByText("soulsteads run-native CLIENT", { exact: true }).isVisible());
+      await choice("Home-managed profile").press("Enter");
+      assert(await region().getByText('soulsteads run "$home" --dry-run', { exact: true }).isVisible());
+      await noOverflow();
+      await click("Services");
+      await page.getByRole("button", { name: "Inspect resource east / atlas-similar", exact: true }).press("Enter");
+      await choice("Direct chat").press("Enter");
+      assert(await region().getByText("No application is bound to this Messaging resource.", { exact: true }).isVisible());
+      assert.equal(await region().getByText("Open Atlas Chat", { exact: false }).count(), 0);
+
+      await click("Hermes");
+      await showFilters();
+      await page.getByRole("combobox", { name: "Machine", exact: true }).selectOption("east");
+      const profileInspect = page.getByRole("button", { name: "Inspect resource east / hermes-root", exact: true });
+      await profileInspect.click();
+      await region().getByText("east / hermes-root", { exact: true }).waitFor();
+      await choice("Native terminal").press("Enter");
+      assert(await region().getByText("hermes profile list", { exact: true }).isVisible());
+      assert.equal(await region().getByText(/hermes --profile/).count(), 0);
+      await choice("Direct chat").press("Enter");
+      assert(await region().getByText(/does not identify a Messaging session/).isVisible());
+      assert.equal(await region().getByText("Open Atlas Chat", { exact: false }).count(), 0);
+      await choice("Home-managed profile").press("Enter");
+      assert(await region().getByText("soulsteads run-hermes --help", { exact: true }).isVisible());
+      await noOverflow();
+      assert.deepEqual(writes, []);
+      assert.deepEqual(await read("history"), []);
+    }, { messagingBin });
+  },
+);
+
+test(
+  "Same-target launch disclosures retain keyboard focus and revoke stale app links",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, content, read, noOverflow }) => {
+      await page.setViewportSize({ width: 320, height: 740 });
+      await click("Overview");
+      await page.getByRole("button", { name: "Inspect resource east / chat", exact: true }).press("Enter");
+      const section = content.getByRole("region", { name: "Launch choices", exact: true });
+      const direct = section.getByText("Direct chat", { exact: true });
+      const native = section.getByText("Native terminal", { exact: true });
+      const link = section.getByRole("link", { name: /^Open Atlas Chat/ });
+      let release, called;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const sent = new Promise((resolve) => { called = resolve; });
+      const fail = async (route) => {
+        called();
+        await pending;
+        await route.fulfill({ status: 503 });
+      };
+      const endpoint = "**/api/apps";
+      const refresh = async () => {
+        await click("Refresh");
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      };
+      await page.route(endpoint, fail);
+      try {
+        await click("Refresh");
+        await sent;
+        await direct.press("Enter");
+        await section.getByText("Checking current application bindings…", { exact: true }).waitFor();
+        assert.equal(await link.count(), 0);
+        await native.press("Enter");
+        release();
+        await section.getByText("Application bindings unavailable. Refresh before choosing a chat.", { exact: true }).waitFor();
+        assert(await direct.evaluate((summary) => summary.parentElement.open));
+        assert(await native.evaluate((summary) => summary.parentElement.open && summary === document.activeElement));
+        assert.equal(await link.count(), 0);
+      } finally {
+        release();
+        await page.unroute(endpoint, fail);
+      }
+      await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      await refresh();
+      await link.waitFor();
+      // Preserve an exact link focus on successful readback, then revoke it
+      // after focusing during an independent inventory response.
+      await link.focus();
+      const binding = await read("apps");
+      let releaseFleet, observeFleet;
+      const request = new Promise((resolve) => { observeFleet = resolve; });
+      const held = new Promise((resolve) => { releaseFleet = resolve; });
+      const fleetEndpoint = "**/api/fleet";
+      const holdFleet = async (route) => {
+        observeFleet();
+        await held;
+        await route.continue();
+      };
+      await page.route(fleetEndpoint, holdFleet);
+      await page.route(endpoint, (route) => route.fulfill({ json: binding }));
+      try {
+        await click("Refresh");
+        await request;
+        await link.focus();
+        releaseFleet();
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+        assert(await link.evaluate((node) => node === document.activeElement));
+      } finally {
+        releaseFleet();
+        await page.unroute(fleetEndpoint, holdFleet);
+        await page.unroute(endpoint);
+      }
+      await page.route(endpoint, (route) => route.fulfill({ json: [] }));
+      await link.focus();
+      await page.evaluate(() => document.querySelector("#refresh").click());
+      await section.getByText("No application is bound to this Messaging resource.", { exact: true }).waitFor();
+      assert.equal(await link.count(), 0);
+      assert(await direct.evaluate((summary) => summary.parentElement.open && summary === document.activeElement));
+      assert(await native.evaluate((summary) => summary.parentElement.open));
+      await noOverflow();
+      assert.deepEqual(await read("history"), []);
     });
   },
 );

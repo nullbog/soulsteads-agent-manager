@@ -164,6 +164,24 @@ async function main() {
     await linked.getByRole("heading", { name: "hermes-observed-gateway", exact: true }).waitFor();
     assert(await linked.getByText("Unit unavailable", { exact: true }).isVisible());
     assert.equal(await linked.getByRole("button", { name: "Restart", exact: true }).count(), 0);
+    const choices = page.getByRole("region", { name: "Launch choices", exact: true });
+    await choices.getByText("Native terminal", { exact: true }).press("Enter");
+    await choices.getByText("Approved root ID: user · Canonical profile: atlas", { exact: true }).waitFor();
+    const nativeCommands = choices.locator("[data-native-hermes] pre");
+    assert.equal(await nativeCommands.count(), 2);
+    const recipes = [await nativeCommands.nth(0).textContent(), await nativeCommands.nth(1).textContent()];
+    assert.deepEqual(recipes, [
+      "HERMES_HOME='/absolute/hermes-parent' hermes --profile atlas profile",
+      "HERMES_HOME='/absolute/hermes-parent' hermes --profile atlas chat",
+    ]);
+    assert(!recipes.some((line) => line.includes("/mnt/fixture") || line.includes("Shared Ω")));
+    await choices.getByText("Direct chat", { exact: true }).press("Enter");
+    assert(await choices.getByText(/does not identify a Messaging session/).isVisible());
+    await choices.getByText("Home-managed profile", { exact: true }).press("Enter");
+    assert(await choices.getByText("soulsteads run-hermes --help", { exact: true }).isVisible());
+    await choices.getByText("Home-managed profile", { exact: true }).press("Enter");
+    await choices.getByText("Direct chat", { exact: true }).press("Enter");
+    await choices.getByText("Native terminal", { exact: true }).press("Enter");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
     const prepare = () => page.getByText("Prepare registration change", { exact: true });
     const operation = () => page.getByRole("combobox", { name: "Registration change", exact: true });
@@ -188,7 +206,7 @@ async function main() {
       assert.equal(fs.readFileSync(policy(local), "utf8"), unchangedLocal);
       assert.equal(fs.readFileSync(path.join(remoteRoot, "profile.yaml"), "utf8"), nativeLabel);
     }
-    const recipe = () => page.locator(".profile-services pre").textContent();
+    const recipe = () => page.locator(".profile-services:not(.launch-choices) pre").textContent();
     await prepare().press("Enter");
     assert(await page.getByText("Run these commands in an authorized admin terminal on the selected SSH machine.", { exact: true }).isVisible());
     await page.getByRole("textbox", { name: "New display name" }).fill("Reviewed Remote Ω");

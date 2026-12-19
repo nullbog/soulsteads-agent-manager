@@ -118,6 +118,14 @@ Run the shown commands in an authorized terminal on the owner machine, including
 
 Review the exact diff locally. If a removal targets an observation with an application binding, coordinate removal or rebinding in the console configuration before installing the staged policy. The staging command does not change application bindings. After pending actions finish, confirm the active file still has the expected hash and retain a private backup. Only the owner installs the staged policy at the existing path, with its original ownership and permissions. Refresh Manager to confirm the resource, display name and unaffected companion registrations. Do not apply an obsolete stage if the policy changes between inspection and activation. Inline comments outside edited values are preserved. Removals that would cut comments inside a multiline assignment require manual review.
 
+#### Launch choices
+
+**Setup → Review launch choices** explains owner-operated paths. An exact Hermes, Agent Home or Messaging resource also shows **Launch choices** in **Inspect resource**. Manager does not start a process, change a policy, choose an account or migrate a session.
+
+- **Native terminal.** Run the native client in the owner terminal on the selected machine. When a registered Hermes observation maps to a single discovered profile, use the canonical profile ID and substitute the approved root's actual path in the printed command. Run the separate `profile` check and verify its returned native path before running `chat`. For a manual registration or unavailable match, identify the root and profile with the owner's native `hermes profile list`. For Codex, OpenCode and Pi, `soulsteads run-native CLIENT` retains each client's native project, account and session behavior. [Agent Home native runtime guide](https://github.com/soulsteads/soulsteads-agent-home/blob/c16b969d50281afe60be44faeeb3a23f837bbbb6/docs/runtimes.md#direct-launch-and-refresh)
+- **Direct chat.** Open an application explicitly bound to a reported Messaging resource. Sign in on that application's origin and select its configured agent there. Refresh keeps the current resource's launch choices open and checks the application binding again. Unconfirmed links are hidden until the check succeeds. A shared logical ID or an application link on a Hermes or Home resource does not identify the Messaging session. If you need an existing conversation, use the Messaging bookmark from that conversation. [Messaging workspace guide](https://github.com/soulsteads/soulsteads-agent-messaging/blob/e6b6508a536543770731317ec89f576463d0112e/docs/PRIVATE-WORKSPACE.md)
+- **Home-managed profile.** In the owner terminal select an existing Home and preview `soulsteads run "$home" --dry-run` with its actual selector. A Hermes-to-Codex launch is a separate `run-hermes` review on Linux with an explicitly selected source, workspace, approved Codex account and model. It starts a fresh native Codex session and leaves Hermes data in place. [Reviewed Hermes launch](https://github.com/soulsteads/soulsteads-agent-home/blob/c16b969d50281afe60be44faeeb3a23f837bbbb6/docs/hermes-import.md#keep-one-link-active-in-your-terminal)
+
 ### OpenClaw and shared components
 
 In **Setup → Register a machine or component**, select **Existing machine** for an installer-created node. Use its machine ID (`local` by default) and the absolute path to its `node.toml`. Select **OpenClaw** and enter the state directory containing `openclaw.json`, not the workspace used for import. For example, after outstanding actions finish, append a reviewed resource like this to the existing policy:
@@ -239,6 +247,14 @@ Declare one to 128 resources. Use unique short IDs (letters, numbers, dots, unde
 A request with `op` set to `act` needs `node`, resource `id`, an advertised `action` and current `revision`. Actions serialize via an advisory lock on the policy file. The revision binds policy and observed status, not file contents. Use one stable policy and one manager per node; quiesce operations before replacing policy. External administrators and service supervisors can still race an action. On errors or lost replies check actual state before another attempt.
 
 ## Development checks
+
+The optional installed Messaging handoff case in `tests/agents.cjs` uses `MANAGER_MESSAGING_BIN` and a pinned local `MANAGER_MESSAGING_NGINX` test executable. Run it in a disposable loopback-only namespace with private scratch, installed Manager and Messaging, OpenSSL, and the Playwright browser tools.
+
+```sh
+MANAGER_BROWSER=webkit node --test --test-name-pattern='Launch choices' tests/agents.cjs
+```
+
+With both optional paths set, the fixture provisions its own state, synthetic HTTPS certificate, and loopback ingress. Cookie acceptance is tested through ordinary Workspace sign-in. The certificate exception is scoped to the disposable browser context. Without nginx, the optional HTTP test verifies navigation to the separate login page. WebKit may reject Messaging's Secure cookie on HTTP even on loopback. No model or native terminal process is started.
 
 From the checkout, run the native checks on Linux or macOS (as a normal user for the installer test):
 

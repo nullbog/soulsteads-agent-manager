@@ -67,6 +67,7 @@
   let discovery = null;
   let inspectedHermes = null;
   let policyDraft = null;
+  let launchView = null;
   let setupDefaults = null;
   let routeIndex = 0;
   let nextRoute = 0;
@@ -380,6 +381,9 @@
   function launch(app) {
     if (app.embed)
       return btn("Open " + app.name, () => openApp(app), "primary");
+    return externalApplicationLink(app);
+  }
+  function externalApplicationLink(app) {
     const a = el("a", "Open " + app.name + " ↗");
     a.href = app.url;
     a.target = "_blank";
@@ -732,7 +736,8 @@
     }
     if (!controls.childElementCount)
       controls.append(el("small", "Observation only"));
-    if (tab === "Overview" || (tab === "Hermes" && r.presence !== "unconfigured"))
+    if (tab === "Overview" || (tab === "Hermes" && r.presence !== "unconfigured") ||
+        (tab === "Services" && ["home", "messaging"].includes(r.kind)))
       controls.append(inspectMachineButton(m.id, r.id));
     return box("card inventory-row", identity, box("item-kind", badge(names[r.kind])),
       observationsGroup, controls);
@@ -760,6 +765,9 @@
           label.hidden = !name || name === label.dataset.hermesLabel;
           label.textContent = name || "";
         }
+        const recipe = $("content").querySelector("[data-native-hermes]");
+        const profile = m.resources.find((resource) => resource.id === inspectedMachine.target);
+        if (recipe && profile) fillNativeHermes(recipe, m, profile);
       }
     });
   }
@@ -785,6 +793,114 @@
         section.append(directory(separate.map((r) => resource({ m, r })), ["Resource", "Product", "Observation", "Actions"]));
     }
     out.append(section);
+  }
+  function nativeProfileIdentity(machine, resource) {
+    const data = inspectedHermes?.node === machine.id ? inspectedHermes.data : undefined;
+    const matches = (data?.roots || []).flatMap((root) => (root.profiles || [])
+      .filter((profile) => profile.registered.includes(resource.id))
+      .map((profile) => ({ root: root.id, id: profile.id })));
+    return matches.length === 1 && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(matches[0].id)
+      ? matches[0] : null;
+  }
+  function renderLaunchChoices(out, machine, resource) {
+    if (launchView?.target !== inspectedMachine || launchView.kind !== resource.kind)
+      launchView = { target: inspectedMachine, kind: resource.kind, open: new Set() };
+    const section = el("section", null, "profile-services launch-choices");
+    const heading = el("h2", "Launch choices");
+    heading.id = "launch-choices-title";
+    section.setAttribute("aria-labelledby", heading.id);
+    section.append(heading, text(`${machine.id} / ${resource.id}`));
+    const modes = [
+      ["Native terminal", () => {
+        const body = box("launch-choice-body");
+        if (isHermesProfile(resource)) {
+          body.append(text(machine.transport === "ssh"
+            ? "Use an authorized terminal on this SSH machine with the account that owns the profile."
+            : "Use a terminal on this machine with the account that owns the profile."));
+          const hint = el("div");
+          hint.dataset.nativeHermes = "";
+          body.append(hint);
+          fillNativeHermes(hint, machine, resource);
+        } else {
+          body.append(text("Run the installed client in your own terminal with its existing project, account and session state."),
+            el("pre", "soulsteads run-native CLIENT"),
+            text("Choose codex, opencode or pi. Use that client's own history to reopen an existing session."));
+        }
+        return body;
+      }],
+      ["Direct chat", () => {
+        const body = box("launch-choice-body");
+        if (loading.has("apps")) {
+          body.append(text("Checking current application bindings…"));
+        } else if (!available.apps) {
+          body.append(text("Application bindings unavailable. Refresh before choosing a chat."));
+        } else if (resource.kind === "messaging") {
+          const exact = apps.filter((app) => app.node === machine.id && app.resource === resource.id
+            && !absentBindings.has(bindingKey(app)));
+          if (exact.length) {
+            body.append(text("Open the registered Messaging application, sign in there, and choose its configured agent. Messaging owns the conversation and backend session."),
+              box("row", ...exact.map((app) => {
+                const link = externalApplicationLink(app);
+                link.dataset.launchLink = JSON.stringify([app.name, app.url]);
+                return link;
+              })));
+          } else body.append(text("No application is bound to this Messaging resource."));
+        } else {
+          body.append(text("Direct chat requires a Messaging application configured by its owner. This profile observation does not identify a Messaging session."),
+            btn("View Messaging services", () => {
+              viewMessagingServices(machine.id);
+            }, "inspect"));
+        }
+        return body;
+      }],
+      ["Home-managed profile", () => {
+        const body = box("launch-choice-body");
+        if (isHermesProfile(resource)) {
+          body.append(text("Agent Home can review an existing Hermes profile for a fresh native Codex session on Linux. Review the exact Hermes source, project, Codex account and model in an authorized terminal before approving a launch."),
+            el("pre", "soulsteads run-hermes --help"),
+            text("This owner workflow does not transfer a native Hermes session."));
+        } else {
+          body.append(text("Choose an existing Agent Home in the owner terminal. Preview its managed launch before running it."),
+            el("pre", 'soulsteads run "$home" --dry-run'),
+            text("Select the actual Agent Home locally. Manager does not prepare an account or move an existing session."));
+        }
+        return body;
+      }],
+    ];
+    for (const [title, content] of modes) {
+      const detail = el("details");
+      detail.dataset.launchMode = title;
+      detail.open = launchView.open.has(title);
+      const summary = el("summary", title);
+      const body = content();
+      const related = body.querySelector("button");
+      if (related) related.dataset.launchLink = "services";
+      detail.append(summary, body);
+      section.append(detail);
+    }
+    out.append(section);
+  }
+  function viewMessagingServices(machine = "") {
+    navigate("Services", () => {
+      for (const filter of ["query", "group", "serviceState"]) $(filter).value = "";
+      $("machine").value = machine;
+      $("product").value = "messaging";
+    });
+    focusContent();
+  }
+  function fillNativeHermes(out, machine, resource) {
+    const selected = nativeProfileIdentity(machine, resource);
+    out.replaceChildren();
+    if (selected && resource.presence === "present") {
+      out.append(text(`Approved root ID: ${selected.root} · Canonical profile: ${selected.id}`),
+        text("Replace the placeholder with the matching Hermes parent root on the owner machine. Run this check first."),
+        el("pre", `HERMES_HOME='/absolute/hermes-parent' hermes --profile ${selected.id} profile`),
+        text("Start chat only after the check reports the intended profile and path."),
+        el("pre", `HERMES_HOME='/absolute/hermes-parent' hermes --profile ${selected.id} chat`));
+    } else {
+      out.append(text("The native profile and root could not be confirmed from current Manager inventory. Identify the exact root and canonical profile in the owner terminal."),
+        el("pre", "hermes profile list"));
+    }
   }
   function renderProfilePolicy(out, machine, profile) {
     const section = el("section", null, "profile-services");
@@ -1086,9 +1202,14 @@
         renderProfileServices(out, m, matches[0]);
         renderProfilePolicy(out, m, matches[0]);
       } else if (!loading.has("fleet")) policyDraft = null;
+      if (target && matches[0] &&
+          (isHermesProfile(matches[0]) || ["home", "messaging"].includes(matches[0].kind))) {
+        renderLaunchChoices(out, m, matches[0]);
+      } else if (!loading.has("fleet")) launchView = null;
       if (target)
         out.append(btn("View all machine resources", () => {
           policyDraft = null;
+          launchView = null;
           inspectedMachine.target = "";
           pageNumber = 1;
           saveRoute();
@@ -1248,6 +1369,15 @@
     const out = $("content");
     if (policyDraft?.target !== (machineInspection || null)) policyDraft = null;
     const active = document.activeElement;
+    const focusedLaunch = active?.closest("details[data-launch-mode]");
+    const launchLink = active?.dataset.launchLink;
+    const oldLaunch = launchView;
+    if (launchView?.target !== machineInspection) launchView = null;
+    else if (launchView) {
+      const details = [...out.querySelectorAll("details[data-launch-mode]")];
+      if (details.length)
+        launchView.open = new Set(details.filter((detail) => detail.open).map((detail) => detail.dataset.launchMode));
+    }
     const focusedPolicyField = active?.dataset.policyField;
     const oldDraft = policyDraft;
     const selection = focusedPolicyField === "name" ?
@@ -1282,7 +1412,7 @@
     syncDiscovery(host);
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
-      setupGuide(out, names, setupDefaults, checkHermesHelper);
+      setupGuide(out, names, setupDefaults, checkHermesHelper, viewMessagingServices);
       setupDefaults = null;
       return;
     }
@@ -1303,6 +1433,13 @@
     }
     if (machineInspection) {
       renderMachine(out, grid, machineInspection);
+      if (focusedLaunch && oldLaunch?.target === machineInspection) {
+        const detail = oldLaunch === launchView && [...out.querySelectorAll("details[data-launch-mode]")]
+          .find((candidate) => candidate.dataset.launchMode === focusedLaunch.dataset.launchMode);
+        const link = detail && launchLink && [...detail.querySelectorAll("[data-launch-link]")]
+          .find((candidate) => candidate.dataset.launchLink === launchLink);
+        (link || (detail && detail.querySelector("summary")) || $("machine-detail-title")).focus({ preventScroll: true });
+      }
       if (oldDraft && oldDraft === policyDraft && focusedPolicyField) {
         const next = out.querySelector(`[data-policy-field="${focusedPolicyField}"]`);
         if (next) {
