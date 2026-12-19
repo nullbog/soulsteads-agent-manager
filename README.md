@@ -17,7 +17,9 @@ On macOS or Linux, run this from a trusted checkout:
 bash install.sh
 ```
 
-The [installer](docs/service.md#first-install) builds the app and starts a private user service. [Sign in](docs/service.md#first-sign-in) and [add your first Hermes profile](docs/service.md#add-your-first-profile). For manual setup, see the [guide index](docs/guide.md).
+The [installer](docs/service.md#first-install) builds the app and starts a private user service. [Sign in](docs/service.md#first-sign-in) and [add your first Hermes profile](docs/service.md#add-your-first-profile).
+
+[Install with Homebrew](docs/service.md#homebrew-macos-and-linux) · [All guides](docs/guide.md)
 
 ## Guides
 

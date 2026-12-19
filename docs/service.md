@@ -17,6 +17,27 @@ Already cloned? Run `bash install.sh` from a trusted checkout as the account tha
 
 Use `bash install.sh --port 8770` to pick a different loopback port (1024–65535). Already have a compatible build? `bash install.sh --binary "$(command -v soulsteads-agent-manager)"` copies that trusted binary instead of compiling. Updating the original later does not change the service copy.
 
+### Homebrew (macOS and Linux)
+
+Prefer just the CLI? With SSH access to this private repository, review the [formula](../Formula/soulsteads-agent-manager.rb), then build from `main`:
+
+```sh
+brew tap soulsteads/manager git@github.com:soulsteads/soulsteads-agent-manager.git
+brew install --HEAD soulsteads/manager/soulsteads-agent-manager
+```
+
+If Homebrew asks for trust, use `brew trust --formula soulsteads/manager/soulsteads-agent-manager` and repeat the install. Homebrew does not start a service. Run `soulsteads-agent-manager --help` to explore the CLI.
+
+To start the service without a source checkout:
+
+```sh
+brew_prefix="$(brew --prefix soulsteads/manager/soulsteads-agent-manager)" &&
+  bash "$brew_prefix/share/soulsteads-agent-manager/install.sh" \
+    --binary "$brew_prefix/bin/soulsteads-agent-manager"
+```
+
+To update the CLI, run `brew upgrade --fetch-HEAD soulsteads/manager/soulsteads-agent-manager`. For an existing service, follow the [binary upgrade instructions](#existing-or-incomplete-installation) separately.
+
 ## First sign-in
 
 Open the printed address, normally `http://127.0.0.1:7810/`. Open `~/.soulsteads-agent-manager/key` privately and paste its contents into the console. Never put it in a URL, command argument, chat or ticket. On a remote server, use a private SSH tunnel with the same loopback port on each end.
