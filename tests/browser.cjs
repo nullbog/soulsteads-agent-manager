@@ -130,6 +130,84 @@ embed=true
     await page.getByText(/Native command exited zero/).waitFor();
     await button("Activity").click();
     await page.getByText("Passed", { exact: true }).first().waitFor();
+    await button("Setup").click();
+    const task = page.getByRole("combobox", { name: "Task", exact: true });
+    const plan = page.locator("#plan");
+    const build = button("Build instructions");
+    const commands = () => plan.locator("pre").allTextContents();
+    const expectInvalid = async (message) => {
+      await build.click();
+      assert.equal(await plan.locator("pre").count(), 0, String(message));
+      assert.match(await plan.innerText(), message);
+    };
+    for (const mode of ["create", "import"]) {
+      await task.selectOption(mode);
+      for (const name of ["Atlas_1", "atlas--1"]) {
+        await page.getByLabel("Home name").fill(name);
+        await expectInvalid(/Check Home name/);
+      }
+    }
+    await task.selectOption("create");
+    const longName = "a".repeat(65);
+    await page.getByLabel("Home name").fill(longName);
+    await build.click();
+    assert.match(
+      (await commands())[0],
+      new RegExp(`^umask 077\n/opt/bin/soulsteads create ${longName} `),
+    );
+    await page.getByLabel("Target runtime").selectOption("soulsteads");
+    await expectInvalid(/Check Home name.*64/);
+    const maxRuntimeName = longName.slice(0, 64);
+    await page.getByLabel("Home name").fill(maxRuntimeName);
+    await build.click();
+    assert.match(
+      await plan.innerText(),
+      new RegExp(`create ${maxRuntimeName} --runtime soulsteads `),
+    );
+    await task.selectOption("register");
+    await page.getByLabel("Logical agent ID").fill("Atlas_1");
+    await page.getByLabel("Resource ID").fill("Resource.v2");
+    await page
+      .getByLabel("Profile, Home or file (optional)")
+      .fill("/srv/atlas");
+    await build.click();
+    assert.match(await plan.innerText(), /id = "Resource\.v2"/);
+    assert.match(await plan.innerText(), /agents = \["Atlas_1"\]/);
+    await task.selectOption("import");
+    const profile = page.getByLabel("Profile name");
+    for (const name of ["design.v2", "Design", "a".repeat(65)]) {
+      await profile.fill(name);
+      await expectInvalid(/Check Profile name/);
+    }
+    await profile.fill("design_v2-1");
+    await build.click();
+    const [inspect, apply] = await commands();
+    assert.match(
+      inspect,
+      /^umask 077\n\/opt\/bin\/soulsteads import-hermes .*--profile design_v2-1$/,
+    );
+    assert.equal(apply, `${inspect} --apply`);
+    assert(!(await plan.innerText()).includes("--allow-partial"));
+    for (const [mode, expected] of [
+      ["backup", ["backup"]],
+      ["restore", ["restore"]],
+      ["move", ["backup", "restore"]],
+    ]) {
+      await task.selectOption(mode);
+      await build.click();
+      const blocks = await commands();
+      for (const [i, command] of expected.entries())
+        assert.match(
+          blocks[i],
+          new RegExp(`^umask 077\nsoulsteads-agent-manager ${command} `),
+          `${mode}: ${command}`,
+        );
+    }
+    assert.match(await plan.innerText(), /restore .*--sha256/);
+    await page.getByLabel("New Home directory").fill("../wrong");
+    assert.equal(await plan.innerText(), "");
+    await build.click();
+    assert(!(await plan.innerText()).includes("restore "));
     for (const width of [320, 390, 1280]) {
       await page.setViewportSize({ width, height: 800 });
       for (const tab of [
@@ -139,6 +217,7 @@ embed=true
         "Machines",
         "Applications",
         "Activity",
+        "Setup",
       ]) {
         await button(tab).click();
         assert(

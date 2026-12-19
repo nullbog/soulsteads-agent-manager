@@ -18,6 +18,7 @@
     "Services",
     "Applications",
     "Activity",
+    "Setup",
   ];
   let session = 0,
     key = "",
@@ -324,6 +325,13 @@
     for (const b of document.querySelectorAll("nav button"))
       b.setAttribute("aria-current", b.textContent === tab ? "page" : "false");
     $("product").hidden = ["Machines", "Activity"].includes(tab);
+    $("filters").hidden = tab === "Setup";
+    $("tools").hidden = tab === "Setup";
+    if (tab === "Setup") {
+      $("scope").textContent = "Operator guides";
+      setupGuide(out, names);
+      return;
+    }
     function grid(cards, empty) {
       out.append(cards.length ? box("grid", ...cards) : text(empty));
     }

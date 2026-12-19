@@ -2,6 +2,8 @@
 
 Optional fleet management for independent agent machines. Stopping Manager does not stop agents, own their sessions, change routing or replace their native tools.
 
+Use **Setup** for guided registration, new Homes, Hermes import, backup, recovery and moves. [Read the onboarding and recovery guide](RECOVERY.md) before moving data. Setup generates local operator instructions; the browser cannot read or transfer your agent files.
+
 ## Start the web console
 
 Build with stable Rust (1.89 or later), a C compiler and `cargo build --release --locked`. The UI is embedded in the binary. Use Linux with OpenSSH for remote hosts; only unit management needs systemd. Manager is single-operator software; use a dedicated, private directory outside your checkouts.
@@ -93,6 +95,7 @@ Declare one to 128 resources. Use unique short IDs (letters, numbers, dots, unde
 `cli` is an optional absolute trusted executable path granting an on-demand, output-free native check for an existing `path`. Use `home` (Soulsteads `verify --no-credential-check`), `hermes` (`config check` with HERMES_HOME), `openclaw` (`config validate` with explicit state and config), `messaging` (`--check-config --config`) or `router` (`--check-config`). Checks run from `/` with HOME and a minimal PATH; configure absolute references. Only use trusted configurations: native commands may initialize local state or load plugins. Passing means CLI exit zero; warnings may remain. `skillstore`, `workboard` and `gateway` use service, file and port observations only. No agent files, credentials or command output are returned.
 
 A request with `op` set to `act` needs `node`, resource `id`, an advertised `action` and current `revision`. Actions serialize via an advisory lock on the policy file. The revision binds policy and observed status, not file contents. Use one stable policy and one manager per node; quiesce operations before replacing policy. External administrators and service supervisors can still race an action. On errors or lost replies check actual state before another attempt.
+
 ## Development checks
 
 ```sh

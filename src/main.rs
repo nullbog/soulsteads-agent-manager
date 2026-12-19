@@ -1,5 +1,6 @@
 mod journal;
 mod node;
+mod recovery;
 mod transport;
 mod web;
 use anyhow::{Result, ensure};
@@ -14,6 +15,22 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Save a clean Agent Home's current commit and its history in a private Git bundle.
+    Backup {
+        home: PathBuf,
+        archive: PathBuf,
+        #[arg(long)]
+        cli: PathBuf,
+    },
+    /// Verify a trusted snapshot, then recover into a new directory without activation.
+    Restore {
+        archive: PathBuf,
+        home: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        cli: PathBuf,
+    },
     /// Read a single request on stdin, using only local grants.
     Node { config: PathBuf },
     /// Start a loopback-only management console for this private directory.
@@ -26,6 +43,13 @@ enum Command {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Backup { home, archive, cli } => recovery::backup(&home, &archive, &cli)?,
+        Command::Restore {
+            archive,
+            home,
+            sha256,
+            cli,
+        } => recovery::restore(&archive, &home, &sha256, &cli)?,
         Command::Serve { root, port } => web::serve(root, port).await?,
         Command::Node { config } => {
             let mut bytes = Vec::new();
