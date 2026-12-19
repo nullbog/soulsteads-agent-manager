@@ -1,0 +1,515 @@
+#storage {
+  --disk-used: #286d61;
+  --disk-free: #d3e8e1;
+  --disk-reserve: #8898a7;
+  --disk-attention: #ad741e;
+  --disk-critical: #a8314c;
+  --disk-historical: #687383;
+  min-width: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+  #storage {
+    --disk-used: #65bb9f;
+    --disk-free: #2a4946;
+    --disk-reserve: #8798ac;
+    --disk-attention: #e4af50;
+    --disk-critical: #fa839a;
+    --disk-historical: #a3b1c0;
+  }
+}
+
+.disk-intro {
+  max-width: 55ch;
+  margin-bottom: 12px;
+}
+
+.disk-toolbar,
+.disk-actions,
+.disk-key,
+.disk-legend,
+.disk-volume-body .disk-primary {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.disk-toolbar {
+  margin-bottom: 14px;
+  justify-content: space-between;
+}
+
+.disk-toolbar .disk-status {
+  color: var(--muted);
+  margin: 0;
+  font-size: .86rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.disk-check {
+  min-inline-size: 8rem;
+}
+
+#storage button[aria-disabled="true"] {
+  opacity: .58;
+  cursor: default;
+}
+
+#storage .disk-check[aria-disabled="true"]:hover {
+  background: var(--accent);
+}
+
+#storage .disk-history button[aria-disabled="true"]:hover {
+  background: var(--surface);
+}
+
+.disk-setup {
+  color: var(--accent);
+  border-color: var(--line);
+}
+
+.disk-metrics {
+  padding: 0;
+  margin: 0 0 14px;
+}
+
+.disk-totals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: clip;
+}
+
+.disk-total {
+  background: var(--surface);
+  padding: 9px 12px;
+  min-width: 0;
+}
+
+.disk-total strong {
+  display: block;
+  font-size: 1.45rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.disk-total small {
+  margin-top: 2px;
+}
+
+.disk-key {
+  margin-top: 6px;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: .85rem;
+}
+
+.disk-legend {
+  gap: 4px 12px;
+}
+
+.disk-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.disk-swatch {
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--field);
+  border-radius: 3px;
+  background: var(--disk-used);
+}
+
+.disk-swatch.available {
+  background: var(--disk-free);
+}
+
+.disk-swatch.reserved {
+  background: var(--disk-reserve);
+}
+
+.disk-thresholds summary {
+  color: var(--muted);
+  min-height: 30px;
+  align-content: center;
+}
+
+.disk-thresholds p {
+  max-width: 62ch;
+}
+
+.disk-filters {
+  margin: 14px 0;
+  display: grid;
+  gap: 8px 10px;
+  grid-template-columns: minmax(0, .85fr) minmax(0, .85fr) minmax(0, 1.25fr) minmax(0, 1fr);
+}
+
+.disk-filters input,
+.disk-filters select {
+  width: 100%;
+}
+
+.disk-filters .filter-field:has(> select) {
+  position: relative;
+}
+
+.disk-filters .filter-field:has(> select)::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 11px;
+  inset-block-end: 20px;
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.disk-filters select {
+  appearance: none;
+  padding-inline: 11px 26px;
+  text-overflow: ellipsis;
+}
+
+main:has(> #storage:not([hidden])) #scope {
+  overflow-wrap: anywhere;
+}
+
+.disk-warning {
+  margin-bottom: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--warning-edge);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  padding: 9px 12px;
+}
+
+.disk-results {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 10px;
+}
+
+.disk-results:not(:has(.disk-history[open])) {
+  align-items: stretch;
+}
+
+.disk-card {
+  display: flex;
+  flex-direction: column;
+  padding: 13px 14px 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+
+.disk-card-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 3px 8px;
+  margin-bottom: 10px;
+}
+
+.disk-card-head h2 {
+  margin: 0;
+  letter-spacing: -.025em;
+}
+
+.disk-owner,
+.disk-pressure,
+.disk-provenance {
+  margin: 0;
+  font-size: .85rem;
+  color: var(--muted);
+}
+
+.disk-owner {
+  grid-column: 1 / -1;
+}
+
+.disk-owner strong {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.disk-volume-body .disk-primary {
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 7px;
+}
+
+.disk-primary strong {
+  font-size: 1.5rem;
+  line-height: 1.15;
+  letter-spacing: -.04em;
+}
+
+.disk-primary span {
+  color: var(--muted);
+  font-size: .93rem;
+}
+
+.disk-bar {
+  display: block;
+  width: 100%;
+  height: 11px;
+  border: 1px solid var(--field);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.disk-bar .used {
+  fill: var(--disk-used);
+}
+
+.disk-bar .used.warn {
+  fill: var(--disk-attention);
+}
+
+.disk-bar .used.bad {
+  fill: var(--disk-critical);
+}
+
+.disk-bar .used.historical {
+  fill: var(--disk-historical);
+}
+
+.disk-bar .available {
+  fill: var(--disk-free);
+}
+
+.disk-bar .reserved {
+  fill: var(--disk-reserve);
+}
+
+.disk-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin: 11px 0 8px;
+}
+
+.disk-facts dt {
+  font-size: .77rem;
+  color: var(--muted);
+}
+
+.disk-facts dd {
+  margin: 2px 0 0;
+  font-size: .89rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.disk-volume-body {
+  padding-bottom: 8px;
+}
+
+.disk-history {
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+}
+
+.disk-history summary {
+  min-height: 34px;
+  margin: 1px 0;
+  align-content: center;
+}
+
+.disk-history-content {
+  margin-bottom: 8px;
+}
+
+.disk-delta,
+.disk-plot-note {
+  margin: 7px 0;
+  font-size: .85rem;
+}
+
+.disk-plot {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 420px;
+  margin-inline: auto;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--canvas);
+}
+
+.disk-plot text {
+  font-size: 10px;
+  fill: var(--muted);
+}
+
+.disk-plot line {
+  stroke: var(--field);
+  stroke-width: .6;
+}
+
+.disk-plot .trace {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.disk-plot circle {
+  fill: var(--accent);
+}
+
+.disk-plot-dates {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: .78rem;
+  width: 100%;
+  max-width: 420px;
+  margin: 4px auto;
+}
+
+.disk-plot-dates time:last-child {
+  text-align: end;
+}
+
+.disk-sample-list {
+  padding-inline-start: 18px;
+  font-size: .84rem;
+  color: var(--muted);
+}
+
+.disk-sample-list li + li {
+  margin-top: 6px;
+}
+
+.disk-empty {
+  grid-column: 1 / -1;
+  background: var(--surface);
+  padding: 16px;
+  border: 1px dashed var(--field);
+  border-radius: 10px;
+  margin: 0;
+}
+
+.disk-more {
+  margin-top: 10px;
+}
+
+.disk-unreported {
+  margin-top: 14px;
+}
+
+.disk-unreported h2 {
+  margin-bottom: 7px;
+}
+
+.disk-unreported ul {
+  display: grid;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  background: var(--surface);
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+
+.disk-unreported li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding: 9px 12px;
+}
+
+.disk-unreported li + li {
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 740px) {
+  .disk-results {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 620px) {
+  #storage:has(.disk-card) .disk-intro {
+    display: none;
+  }
+
+  .disk-intro {
+    margin-top: 3px;
+    margin-bottom: 10px;
+  }
+
+  .disk-toolbar {
+    margin-bottom: 10px;
+  }
+
+  .disk-totals .disk-total {
+    padding: 7px 8px;
+  }
+
+  .disk-total small {
+    font-size: .76rem;
+  }
+
+  .disk-filters {
+    grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
+    margin-block: 10px;
+  }
+
+  .disk-thresholds summary,
+  .disk-history summary {
+    min-height: 44px;
+  }
+
+  .disk-key {
+    column-gap: 4px;
+  }
+
+  .disk-legend {
+    column-gap: 7px;
+  }
+
+  .disk-card {
+    padding-inline: 11px;
+  }
+
+  .disk-facts {
+    gap: 5px;
+  }
+
+  .disk-facts dd {
+    font-size: .83rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .disk-bar,
+  .disk-swatch {
+    forced-color-adjust: none;
+    border-color: CanvasText;
+  }
+
+  .disk-bar .used,
+  .disk-bar .used.warn,
+  .disk-bar .used.bad,
+  .disk-bar .used.historical,
+  .disk-swatch.used { fill: Highlight; background: Highlight; }
+  .disk-bar .available,
+  .disk-swatch.available { fill: Canvas; background: Canvas; }
+  .disk-bar .reserved,
+  .disk-swatch.reserved { fill: GrayText; background: GrayText; }
+}

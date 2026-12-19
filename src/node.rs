@@ -1,3 +1,4 @@
+use crate::disk::{self, Enrollment};
 use crate::hermes::{self, Discovery, Root};
 use crate::skillstore_install::{self, InstallPolicy, Operation as InstallOperation};
 use anyhow::{Result, ensure};
@@ -25,6 +26,8 @@ struct Policy {
     #[serde(default)]
     hermes_root: Vec<Root>,
     skillstore_install: Option<InstallPolicy>,
+    #[serde(default)]
+    storage: Vec<Enrollment>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +61,9 @@ pub enum Kind {
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
     Inventory {
+        node: String,
+    },
+    Storage {
         node: String,
     },
     DiscoverHermes {
@@ -442,6 +448,17 @@ pub(crate) fn discover_hermes(
     Ok(result)
 }
 
+pub(crate) fn storage(file: &Path, node: &str) -> Result<disk::Reply> {
+    let text = read_regular_file(file, "node policy")?;
+    let policy = parse_policy(&text, node)?;
+    let reply = disk::observe(node, &policy.storage);
+    ensure!(
+        read_regular_file(file, "node policy")? == text,
+        "node policy changed during storage check"
+    );
+    Ok(reply)
+}
+
 fn validate(policy: &Policy, node: &str) -> Result<()> {
     ensure!(
         valid(node)
@@ -450,6 +467,7 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
         "invalid node"
     );
     hermes::validate_roots(&policy.hermes_root)?;
+    disk::validate(&policy.storage)?;
     if let Some(install) = &policy.skillstore_install {
         skillstore_install::validate(install)?;
     }
@@ -560,7 +578,9 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
     handle.read_to_string(&mut text)?;
     let node = match &request {
         Request::Inventory { node } | Request::Act { node, .. } => node.clone(),
-        Request::DiscoverHermes { .. } | Request::SkillstoreInstall { .. } => {
+        Request::Storage { .. }
+        | Request::DiscoverHermes { .. }
+        | Request::SkillstoreInstall { .. } => {
             anyhow::bail!("expected an inventory or service request")
         }
     };
@@ -576,7 +596,9 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
             }))
             .await?;
         }
-        Request::DiscoverHermes { .. } | Request::SkillstoreInstall { .. } => unreachable!(),
+        Request::Storage { .. }
+        | Request::DiscoverHermes { .. }
+        | Request::SkillstoreInstall { .. } => unreachable!(),
         Request::Act {
             id,
             action,

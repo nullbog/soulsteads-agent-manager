@@ -12,6 +12,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
     move: "Move or relocate an Agent Home",
     launch: "Review launch choices",
     skillstore: "Install Skillstore",
+    storage: "Enroll a filesystem",
   };
   const registration = { new: "New machine", existing: "Existing machine" };
   const fields = {
@@ -59,6 +60,7 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
   };
   const layout = {
     skillstore: [],
+    storage: [],
     launch: [],
     create: ["name", "runtime", "dest", "cli"],
     import: ["source", "profile", "name", "runtime", "dest", "cli"],
@@ -163,10 +165,25 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
     refreshInstaller = null;
     inputs.replaceChildren();
     introduction.hidden = task.value === "skillstore";
-    submit.hidden = ["launch", "skillstore"].includes(task.value);
+    submit.hidden = ["launch", "skillstore", "storage"].includes(task.value);
     if (task.value === "skillstore") {
       refreshInstaller = skillstoreInstaller(plan, installDefaults);
       installDefaults = undefined;
+      return;
+    }
+    if (task.value === "storage") {
+      plan.append(
+        element("h2", "1 · Upgrade the machine helper"),
+        element("p", "Use a Storage-capable Agent Manager helper on the selected machine. For SSH, upgrade the exact executable used by the existing forced command before adding the enrollment."),
+        element("h2", "2 · Review a private policy update"),
+        element("p", "Append one entry per filesystem to a staging copy of the existing node policy. Choose an unused ID and a display label. Use the root or an actual mount point. Keep every existing policy entry."),
+        element("pre", `[[storage]]
+id = "root"
+label = "System disk"
+path = "/"`),
+        element("h2", "3 · Validate and check storage"),
+        element("p", "Run the active helper’s check-policy command on the staging copy. Keep a backup, then install the validated policy on the owning machine and open Storage. Remove the storage entries before downgrading a helper."),
+      );
       return;
     }
     if (task.value === "launch") {
@@ -224,16 +241,17 @@ function setupGuide(out, products, defaults = null, checkHermesHelper, viewMessa
   }
   task.onchange = reset;
   if (defaults?.kind === "hermes") task.value = "hermes";
+  if (defaults?.kind === "storage") task.value = "storage";
   if (defaults?.skillstore) task.value = "skillstore";
   reset();
   form.oninput = (event) => {
-    if (["launch", "skillstore"].includes(task.value)) return;
+    if (["launch", "skillstore", "storage"].includes(task.value)) return;
     clearPlan();
     if (task.value === "hermes" && event.target.name === "node") checkHelper();
   };
   form.onsubmit = (e) => {
     e.preventDefault();
-    if (["launch", "skillstore"].includes(task.value)) return;
+    if (["launch", "skillstore", "storage"].includes(task.value)) return;
     clearPlan();
     const v = Object.fromEntries(new FormData(form)),
       mode = task.value;

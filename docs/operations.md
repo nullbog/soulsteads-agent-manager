@@ -193,6 +193,30 @@ After installation, verify the exact user service and check its state independen
 
 For an unconfirmed installation, use **Check installation receipt** with the exact ticket shown in Setup or Activity. Readback does not replay the request and never overwrites existing files. If the owning machine cannot resolve the ticket, inspect its private state before any further changes. Existing or partial conflicting files require owner review.
 
+### Observe filesystem capacity
+
+Open **Storage** to compare the enrolled filesystems by machine or group. The first visit checks unobserved or old readings in scope. **Check storage** refreshes the selected scope. The bar shows used, available to ordinary users, and reserved capacity. Attention starts at 85% used and Critical at 95% of usable space, or when there is no usable capacity. The bar includes reserved capacity. Shared devices enrolled across machines are separate observations. A second enrollment of the same filesystem on one machine is shown as an alias.
+
+In **Setup**, choose **Enroll a filesystem** for the owner checklist. Upgrade the exact local or SSH node helper before adding these entries. Add them to a private staging copy of the existing node policy, preserve existing entries, and validate with the active helper:
+
+```toml
+[[storage]]
+id = "root"
+label = "System disk"
+path = "/"
+
+[[storage]]
+id = "app-data"
+label = "Application data"
+path = "/srv/app-data"
+```
+
+Each exact ID and physical absolute root or mount point must be distinct in a node policy. An optional label accepts up to 64 ASCII letters, numbers, spaces, periods, dashes and underscores. A node supports up to 16 enrollments. The path must identify a mounted filesystem, including the root, without symlinks in any path component. A missing mount does not report the backing directory's capacity. On systems where a mount ID is unavailable, non-root measurements require the filesystem device to differ from that of the parent.
+
+Run `soulsteads-agent-manager check-policy MACHINE /path/to/staged-policy.toml` on the owning machine before activating the change. Storage sends only filesystem counters and safe enrollment identifiers to the console. It uses a separate read-only helper request with no service action or file-tree scan. If a helper is too old to return a storage report, ordinary inventory still works with its compatible policy. Remove the new `[[storage]]` entries before downgrading to an older helper.
+
+**Usage history** stores checks as discrete samples, up to 48 readings per filesystem and 30 days. The Manager stores the measurements in its private `storage.db`; the browser receives safe labels, counters and timestamps but no filesystem paths. A failed read preserves the latest comparable reading as **Last known**. When the device or enrollment changes, the chart starts a separate series. Use the normal private Manager state directory backup if you'd like to retain observations.
+
 ### Additional machines
 
 Install the same Manager version on the remote machine, built for that host. Give a dedicated SSH key access only to the helper under the account that owns the services. Example prefix for its `authorized_keys` entry (follow with that key's public part):

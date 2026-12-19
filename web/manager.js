@@ -13,7 +13,7 @@
     openclaw: "OpenClaw",
   };
   const navSections = {
-    "Inventory": ["Overview", "Agents", "Machines", "Services", "Applications"],
+    "Inventory": ["Overview", "Agents", "Machines", "Storage", "Services", "Applications"],
     "Runtimes": ["Hermes", "OpenClaw"],
     "Operations": ["Activity", "Setup"],
   };
@@ -92,6 +92,22 @@
   const badge = (label, tone = "") => el("span", label, "badge " + tone);
   const text = (x) => el("p", x);
   const number = new Intl.NumberFormat();
+  let storageSelection = null;
+  const storage = storageView($("storage"), async (route, body) => {
+    const current = session;
+    try {
+      return await api(route, body);
+    } catch (error) {
+      if (session === current && error.message === "401") logout("Access key not accepted.");
+      throw error;
+    }
+  }, () => {
+    navigate("Setup", () => { setupDefaults = { kind: "storage" }; });
+    focusContent();
+  }, (scope) => {
+    $("scope").textContent = scope || "All machines";
+    saveRoute();
+  });
   function expand(id, open) {
     $(id).setAttribute("aria-expanded", String(open));
   }
@@ -145,13 +161,14 @@
       inspectedMachine,
       pageNumber,
       values: filters.map((id) => $(id).value),
+      storage: tab === "Storage" ? storageSelection || storage.scope() : null,
     });
   }
   function updateRoute(push = false) {
     const url = new URL("/", location.origin);
     if (tab !== "Overview") url.searchParams.set("view", views[tabs.indexOf(tab)]);
     for (const [id, values, visible] of [
-      ["product", names, !runtimeViews[tab] && !["Machines", "Activity", "Setup"].includes(tab)],
+      ["product", names, !runtimeViews[tab] && !["Machines", "Storage", "Activity", "Setup"].includes(tab)],
       ["finding", findings, tab === "Overview"],
     ]) {
       const value = $(id).value;
@@ -171,6 +188,7 @@
     const params = new URLSearchParams(location.search);
     tab = tabs[views.indexOf(params.get("view"))] || "Overview";
     const remembered = routeMemory.get(routeIndex);
+    storageSelection = remembered?.storage || null;
     filters.forEach((id, i) => { $(id).value = remembered?.values[i] || ""; });
     inspectedAgent = remembered?.inspectedAgent || null;
     inspectedMachine = remembered?.inspectedMachine || null;
@@ -215,6 +233,8 @@
     receipts = [];
     available = {};
     routeMemory.clear();
+    storage.clear();
+    storageSelection = null;
     absentBindings.clear();
     loading.clear();
     discovery = null;
@@ -1322,6 +1342,10 @@
     title.id = "machine-detail-title";
     title.tabIndex = -1;
     out.append(btn("Back to results", () => history.back(), "back-button"), title);
+    if (!target) out.append(btn("View storage", () => {
+      navigate("Storage", () => { storageSelection = { machine: id, group: m?.group || "" }; });
+      focusContent();
+    }, "inspect"));
     if (m?.online) {
       out.append(text([`Reporting • ${m.transport.toUpperCase()}`, m.group, `${m.resources.length} observed resources`].filter(Boolean).join(" · ")));
       const matches = target ? m.resources.filter((r) => r.id === target) : m.resources;
@@ -1546,9 +1570,19 @@
     $("outcome").hidden = tab !== "Activity";
     $("group").disabled = !available.fleet;
     $("filters").hidden = tab === "Setup" || !!agentInspection || !!machineInspection;
-    $("tools").hidden = tab === "Setup";
+    $("tools").hidden = tab === "Setup" || tab === "Storage";
+    $("notice").hidden = tab === "Storage";
+    out.hidden = tab === "Storage";
     updateFilters();
     syncDiscovery(host);
+    if (tab === "Storage") {
+      $("filters").hidden = true;
+      const selection = storageSelection;
+      storageSelection = null;
+      storage.show(selection);
+      return;
+    }
+    storage.hide();
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
       refreshSetup = setupGuide(out, names, setupDefaults, checkHermesHelper, viewMessagingServices, setupSkillstore);
@@ -1855,6 +1889,7 @@
     Overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     Agents: "M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M20 21v-2a4 4 0 0 0-2-3.5M14 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM17 4a3 3 0 0 1 0 6",
     Machines: "M3 4h18v7H3zM3 13h18v7H3zM6 7.5h1M6 16.5h1M11 7.5h6M11 16.5h6",
+    Storage: "M3 6h18v12H3zM3 13h18M17 15.5h1M6 15.5h6",
     Services: "M3 12h4l3-7 4 14 3-7h4",
     Applications: "M3 4h18v16H3zM3 8h18M6 6h1",
     Hermes: "M3 5h7l3 4h8v10H3zM8 14h8",
@@ -1913,7 +1948,7 @@
   };
   $("skip").onclick = (event) => {
     event.preventDefault();
-    focusContent("content");
+    focusContent(tab === "Storage" ? "storage" : "content");
   };
   $("manualHermes").onclick = () => manualHermes($("machine").value);
   window.addEventListener("popstate", (event) => {
@@ -1937,6 +1972,7 @@
   restoreRoute(history.state);
   setInterval(() => {
     if ($("shell").hidden || busy) return;
+    if (tab === "Storage") { storage.tick(); return; }
     const updated = formatReadTime();
     if ($("time").textContent !== updated) $("time").textContent = updated;
   }, 5000);

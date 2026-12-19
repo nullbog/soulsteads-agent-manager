@@ -201,6 +201,17 @@ impl Machine {
         Ok(reply)
     }
 
+    pub async fn storage(&self, root: &Path) -> Result<crate::disk::Reply> {
+        let budget = Duration::from_secs(if self.ssh.is_some() { 9 } else { 3 });
+        let request = Request::Storage {
+            node: self.id.clone(),
+        };
+        let bytes = self.exchange(root, request, budget).await?;
+        let reply: crate::disk::Reply = serde_json::from_slice(&bytes)?;
+        ensure!(reply.valid_for(&self.id), "invalid storage response");
+        Ok(reply)
+    }
+
     pub async fn discover_hermes(&self, root: &Path, review: Option<Review>) -> Result<Discovery> {
         let req = Request::DiscoverHermes {
             node: self.id.clone(),

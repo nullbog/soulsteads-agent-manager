@@ -1,3 +1,4 @@
+mod disk;
 mod hermes;
 mod journal;
 mod node;
@@ -132,6 +133,9 @@ async fn main() -> Result<()> {
             let json = match request {
                 node::Request::DiscoverHermes { node, review } => {
                     serde_json::to_string(&node::discover_hermes(&config, &node, review.as_ref())?)?
+                }
+                node::Request::Storage { node } => {
+                    serde_json::to_string(&node::storage(&config, &node)?)?
                 }
                 node::Request::SkillstoreInstall { node, request } => {
                     serde_json::to_string(&node::skillstore_install(&config, &node, request)?)?

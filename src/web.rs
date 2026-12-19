@@ -1,4 +1,5 @@
 use crate::{
+    disk::{MachineReport, Sample, Store as StorageStore},
     node::Request as NodeRequest,
     skillstore_install::{
         Operation as InstallOperation, Outcome as InstallOutcome, Reply as InstallReply,
@@ -29,6 +30,9 @@ struct Manager {
     discovery_readers: Semaphore,
     install_readers: Arc<Semaphore>,
     journal: std::sync::Mutex<crate::journal::Journal>,
+    storage: std::sync::Mutex<StorageStore>,
+    storage_checks: Semaphore,
+    storage_nodes: Vec<Semaphore>,
 }
 
 #[derive(serde::Deserialize)]
@@ -228,6 +232,64 @@ async fn inventory(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
     }
     Ok(Json(out))
 }
+async fn storage_overview(State(app): State<App>) -> Result<Json<Vec<MachineReport>>, Code> {
+    let mut store = app.storage.lock().map_err(storage_error)?;
+    app.fleet
+        .machine
+        .iter()
+        .map(|machine| store.report(machine))
+        .collect::<Result<_>>()
+        .map(Json)
+        .map_err(storage_error)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageCheck {}
+
+async fn storage_check(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+    Json(StorageCheck {}): Json<StorageCheck>,
+) -> Result<Json<MachineReport>, Code> {
+    let (index, machine) = app
+        .fleet
+        .machine
+        .iter()
+        .enumerate()
+        .find(|(_, machine)| machine.id == node)
+        .ok_or(Code::NOT_FOUND)?;
+    let _machine = app.storage_nodes[index]
+        .try_acquire()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let _permit = app
+        .storage_checks
+        .try_acquire()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let reply = machine.storage(&app.root).await.ok();
+    let mut store = app.storage.lock().map_err(storage_error)?;
+    store
+        .record(&node, reply, &app.fleet)
+        .map_err(storage_error)?;
+    Ok(Json(store.report(machine).map_err(storage_error)?))
+}
+
+async fn storage_history(
+    State(app): State<App>,
+    axum::extract::Path((node, volume)): axum::extract::Path<(String, String)>,
+) -> Result<Json<Vec<Sample>>, Code> {
+    if !app.fleet.machine.iter().any(|machine| machine.id == node) || !crate::node::valid(&volume) {
+        return Err(Code::NOT_FOUND);
+    }
+    app.storage
+        .lock()
+        .map_err(storage_error)?
+        .history(&node, &volume)
+        .map_err(storage_error)?
+        .map(Json)
+        .ok_or(Code::NOT_FOUND)
+}
+
 async fn discover_hermes(
     State(app): State<App>,
     axum::extract::Path(node): axum::extract::Path<String>,
@@ -342,6 +404,9 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
     let host = console_host(&console);
     let app = Arc::new(Manager {
         journal: std::sync::Mutex::new(crate::journal::Journal::open(&root)?),
+        storage: std::sync::Mutex::new(StorageStore::new(&root)),
+        storage_checks: Semaphore::new(8),
+        storage_nodes: fleet.machine.iter().map(|_| Semaphore::new(1)).collect(),
         root,
         fleet,
         host: host.to_owned(),
@@ -383,6 +448,24 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
             }),
         )
         .route(
+            "/storage.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../web/storage.js"),
+                )
+            }),
+        )
+        .route(
+            "/storage.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css; charset=utf-8")],
+                    include_str!("../web/storage.css"),
+                )
+            }),
+        )
+        .route(
             "/mark.svg",
             get(|| async {
                 (
@@ -396,6 +479,9 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
             get(|State(app): State<App>| async move { Json(json!(app.fleet.app)) }),
         )
         .route("/api/fleet", get(inventory))
+        .route("/api/storage", get(storage_overview))
+        .route("/api/storage/{node}", axum::routing::post(storage_check))
+        .route("/api/storage/{node}/{volume}/history", get(storage_history))
         .route("/api/hermes/{node}", get(discover_hermes))
         .route("/api/hermes/{node}/{root}/{profile}", get(review_hermes))
         .route(
