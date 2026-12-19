@@ -1,0 +1,405 @@
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub fn valid(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    id: String,
+    resource: Vec<Resource>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    id: String,
+    kind: Kind,
+    path: Option<PathBuf>,
+    unit: Option<String>,
+    #[serde(default)]
+    control: bool,
+    cli: Option<PathBuf>,
+    port: Option<u16>,
+    #[serde(default)]
+    agents: Vec<String>,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Home,
+    Hermes,
+    OpenClaw,
+    Messaging,
+    Router,
+    Workboard,
+    Gateway,
+    Skillstore,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    Inventory {
+        node: String,
+    },
+    Act {
+        node: String,
+        id: String,
+        action: Action,
+        revision: String,
+    },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub node: String,
+    pub resources: Vec<Item>,
+    pub outcome: Option<Outcome>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Item {
+    pub id: String,
+    pub kind: Kind,
+    pub presence: Presence,
+    pub actions: Vec<Action>,
+    pub unit: Option<String>,
+    pub service: Option<Service>,
+    pub listening: Option<bool>,
+    pub revision: String,
+    pub agents: Vec<String>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Presence {
+    Present,
+    Missing,
+    Unavailable,
+    Unconfigured,
+}
+impl Resource {
+    fn presence(&self) -> Presence {
+        let Some(p) = &self.path else {
+            return Presence::Unconfigured;
+        };
+        let marker = match self.kind {
+            Kind::Home => p.join("soulsteads.json"),
+            Kind::Hermes => p.join("config.yaml"),
+            Kind::OpenClaw => p.join("openclaw.json"),
+            _ => p.clone(),
+        };
+        match fs::symlink_metadata(marker) {
+            Ok(m) if m.is_file() || self.kind == Kind::Skillstore && m.is_dir() => {
+                Presence::Present
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Presence::Missing,
+            _ => Presence::Unavailable,
+        }
+    }
+}
+use sha2::{Digest, Sha256};
+use std::process::Stdio;
+use tokio::{
+    net::TcpStream,
+    process::Command,
+    time::{Duration, timeout},
+};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Check,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Verified,
+    Unknown,
+    Refused,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub state: String,
+    pub sub: String,
+    pub pid: u32,
+    pub restarts: u64,
+    pub invocation: String,
+}
+fn systemctl() -> Command {
+    let mut cmd = Command::new("/usr/bin/systemctl");
+    cmd.args(["--user", "--no-pager", "--no-ask-password"])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+async fn observe(unit: &str) -> Option<Service> {
+    let out = timeout(
+        Duration::from_secs(3),
+        systemctl()
+            .args([
+                "show",
+                "-p",
+                "Id,LoadState,ActiveState,SubState,InvocationID,MainPID,NRestarts",
+                "--",
+                unit,
+            ])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let field = |name: &str| text.lines().find_map(|s| s.strip_prefix(name));
+    if field("LoadState=")? != "loaded" || field("Id=")? != unit {
+        return None;
+    }
+    Some(Service {
+        state: field("ActiveState=")?.into(),
+        sub: field("SubState=")?.into(),
+        pid: field("MainPID=")?.parse().ok()?,
+        restarts: field("NRestarts=")?.parse().ok()?,
+        invocation: field("InvocationID=")?.into(),
+    })
+}
+impl Service {
+    fn running(&self) -> bool {
+        self.state == "active"
+            && self.sub == "running"
+            && self.pid > 0
+            && self.invocation.len() == 32
+    }
+}
+impl Resource {
+    async fn inspect(&self, policy: &str) -> Item {
+        let presence = self.presence();
+        let mut actions = vec![];
+        if self.cli.is_some() && presence == Presence::Present {
+            actions.push(Action::Check);
+        }
+        let service = match self.unit.as_deref() {
+            Some(u) => observe(u).await,
+            None => None,
+        };
+        if self.control
+            && let Some(s) = &service
+        {
+            if s.running() {
+                actions.extend([Action::Stop, Action::Restart]);
+            } else if matches!(s.state.as_str(), "inactive" | "failed") && s.pid == 0 {
+                actions.push(Action::Start);
+            }
+        }
+        let listening = if let Some(port) = self.port {
+            Some(matches!(
+                timeout(
+                    Duration::from_millis(500),
+                    TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+                )
+                .await,
+                Ok(Ok(_))
+            ))
+        } else {
+            None
+        };
+        let mut item = Item {
+            id: self.id.clone(),
+            kind: self.kind,
+            presence,
+            actions,
+            unit: self.unit.clone(),
+            service,
+            listening,
+            revision: String::new(),
+            agents: self.agents.clone(),
+        };
+        let mut hash = Sha256::new();
+        hash.update(policy);
+        hash.update(serde_json::to_vec(&item).unwrap());
+        item.revision = format!("{:x}", hash.finalize());
+        item
+    }
+    fn checker(&self) -> Option<Command> {
+        let path = self.path.as_ref()?;
+        let mut cmd = Command::new(self.cli.as_ref()?);
+        cmd.env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", std::env::var_os("HOME")?)
+            .current_dir("/");
+        match self.kind {
+            Kind::Home => cmd.args(["verify", "--no-credential-check"]).arg(path),
+            Kind::Hermes => cmd.env("HERMES_HOME", path).args(["config", "check"]),
+            Kind::OpenClaw => cmd
+                .env("OPENCLAW_CONFIG_READONLY", "1")
+                .env("OPENCLAW_STATE_DIR", path)
+                .env("OPENCLAW_CONFIG_PATH", path.join("openclaw.json"))
+                .args(["config", "validate"]),
+            Kind::Messaging => cmd.args(["--check-config", "--config"]).arg(path),
+            Kind::Router => cmd.arg("--check-config").arg(path),
+            _ => return None,
+        };
+        Some(cmd)
+    }
+    async fn execute(&self, before: &Item, action: Action) -> Outcome {
+        let mut cmd = match action {
+            Action::Check => match self.checker() {
+                Some(c) => c,
+                None => return Outcome::Refused,
+            },
+            _ => {
+                let mut c = systemctl();
+                c.args([
+                    match action {
+                        Action::Start => "start",
+                        Action::Stop => "stop",
+                        Action::Restart => "restart",
+                        _ => unreachable!(),
+                    },
+                    "--",
+                    self.unit.as_deref().unwrap(),
+                ]);
+                c
+            }
+        };
+        let done = timeout(
+            Duration::from_secs(20),
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await;
+        let Ok(Ok(status)) = done else {
+            return Outcome::Unknown;
+        };
+        if !status.success() {
+            return Outcome::Failed;
+        }
+        if action == Action::Check {
+            return Outcome::Passed;
+        }
+        let Some(after) = observe(self.unit.as_deref().unwrap()).await else {
+            return Outcome::Unknown;
+        };
+        let verified = if action == Action::Stop {
+            after.state == "inactive" && after.pid == 0
+        } else {
+            after.running() && after.invocation != before.service.as_ref().unwrap().invocation
+        };
+        if verified {
+            Outcome::Verified
+        } else {
+            Outcome::Unknown
+        }
+    }
+}
+
+fn validate(policy: &Policy, node: &str) -> Result<()> {
+    ensure!(
+        valid(node) && policy.id == node && (1..=128).contains(&policy.resource.len()),
+        "invalid node"
+    );
+    let mut ids = HashSet::new();
+    let mut units = HashSet::new();
+    for r in &policy.resource {
+        ensure!(
+            valid(&r.id)
+                && ids.insert(&r.id)
+                && (r.path.is_some() || r.unit.is_some() || r.port.is_some())
+                && r.port != Some(0)
+                && r.path.as_ref().is_none_or(|p| p.is_absolute())
+                && r.agents.len() <= 32
+                && r.agents.iter().all(|s| valid(s)),
+            "invalid resource"
+        );
+        if let Some(u) = &r.unit {
+            ensure!(
+                units.insert(u)
+                    && u.strip_suffix(".service").is_some_and(|s| !s.is_empty()
+                        && s.len() < 200
+                        && s.as_bytes()[0].is_ascii_alphanumeric()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b))),
+                "invalid unit"
+            );
+        } else {
+            ensure!(!r.control, "control needs a unit");
+        }
+        if let Some(c) = &r.cli {
+            ensure!(
+                c.is_absolute() && r.checker().is_some(),
+                "unsupported check"
+            );
+        }
+    }
+    Ok(())
+}
+pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
+    let mut handle = fs::File::open(file)?;
+    if matches!(request, Request::Act { .. }) {
+        handle.try_lock()?;
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut handle, &mut text)?;
+    let policy: Policy =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid node policy"))?;
+    let node = match &request {
+        Request::Inventory { node } | Request::Act { node, .. } => node.clone(),
+    };
+    validate(&policy, &node)?;
+    let mut resources = Vec::new();
+    let mut outcome = None;
+    match request {
+        Request::Inventory { .. } => {
+            for r in &policy.resource {
+                resources.push(r.inspect(&text).await);
+            }
+        }
+        Request::Act {
+            id,
+            action,
+            revision,
+            ..
+        } => {
+            let r = policy
+                .resource
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown resource"))?;
+            let item = r.inspect(&text).await;
+            outcome = Some(
+                if revision != item.revision
+                    || !item.actions.contains(&action)
+                    || fs::read_to_string(file)? != text
+                {
+                    Outcome::Refused
+                } else {
+                    r.execute(&item, action).await
+                },
+            );
+        }
+    }
+    Ok(Reply {
+        node,
+        resources,
+        outcome,
+    })
+}
