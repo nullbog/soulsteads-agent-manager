@@ -976,3 +976,139 @@ test(
     });
   },
 );
+
+test(
+  "Hermes profile inspection exposes only exact local unit grants and every affected profile before confirmation",
+  { timeout: 35000 },
+  async () => {
+    await withFleet(async ({ page, click, content, card, noOverflow, read, fixtureRoot, validatePolicy }) => {
+      const policy = path.join(fixtureRoot, "east.toml");
+      const present = JSON.stringify(path.join(fixtureRoot, "present"));
+      fs.appendFileSync(policy, [
+        "", "", "[[resource]]", 'id = "constructor"', 'kind = "hermes"',
+        `path = ${present}`, 'agents = ["ghost"]',
+        "", "[[resource]]", 'id = "manual-second"', 'kind = "hermes"',
+        `path = ${present}`, 'agents = ["ghost"]', 'display_name = "Shared Label"', "",
+      ].join("\n"));
+      assert.match(validatePolicy("east"), /Policy valid/);
+      const native = await read("hermes/east");
+      assert.equal(Object.hasOwn(native.labels, "constructor"), false);
+      assert.equal(native.labels["manual-second"], "Shared Label");
+      const report = await read("fleet");
+      const east = report.find((m) => m.id === "east");
+      const west = report.find((m) => m.id === "west");
+      const shared = east.resources.find((r) => r.id === "hermes-unit");
+      const second = east.resources.find((r) => r.id === "hermes-explicit");
+      const profile = east.resources.find((r) => r.id === "hermes-root");
+      shared.agents = ["ghost", "ghost", "unregistered-member"];
+      shared.actions = ["restart"];
+      shared.service = {
+        state: "active", sub: "running", pid: 1234, invocation: "a".repeat(32),
+        restarts: 0, unit_file_state: "enabled", uptime_seconds: 60,
+      };
+      const extra = (id, agents, presence = "present") => ({
+        ...profile, id, agents, presence, service: null, actions: [],
+      });
+      east.resources.push(extra("same-name-no-link", ["Ghost"]));
+      west.resources.push({ ...shared, id: "remote-decoy" }, extra("remote-profile", ["ghost"]));
+      const names = { "hermes-root": "Shared Label", "manual-second": "Shared Label" };
+      let release, arrived;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const requested = new Promise((resolve) => { arrived = resolve; });
+      let hold = false;
+      let unavailable = false;
+      await page.route("**/api/fleet", (route) => route.fulfill({ json: report }));
+      await page.route("**/api/hermes/east", async (route) => {
+        if (hold) {
+          arrived();
+          await pending;
+        }
+        if (unavailable) return route.fulfill({ status: 503 });
+        await route.fulfill({ json: { node: "east", roots: [], labels: names } });
+      });
+      const writes = [];
+      page.on("request", (r) => { if (r.method() === "POST") writes.push(r.url()); });
+      try {
+        await click("Refresh");
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+        await click("Hermes");
+        await page.getByRole("button", { name: "Inspect resource east / hermes-root", exact: true }).press("Enter");
+        await content.getByRole("heading", { name: "Linked Hermes services", exact: true }).waitFor();
+        const services = content.getByRole("region", { name: "Linked Hermes services" });
+        await services.getByText("Multiple linked units.", { exact: false }).waitFor();
+        assert(await card(shared.id).isVisible());
+        assert(await card(second.id).isVisible());
+        assert.equal(await card("generic-gateway").count(), 0);
+        assert.equal(await card("remote-decoy").count(), 0);
+        assert.equal(await card(second.id).getByRole("button", { name: "Restart" }).count(), 0);
+        assert(await services.getByText("A running service does not establish", { exact: false }).isVisible());
+        await card(profile.id).getByText("Shared Label", { exact: true }).waitFor();
+        hold = true;
+        await card(shared.id).getByRole("button", { name: "Restart", exact: true }).press("Enter");
+        const dialog = page.getByRole("dialog", { name: "Restart east / hermes-unit?" });
+        const confirm = dialog.getByRole("button", { name: "Confirm restart", exact: true });
+        await requested;
+        assert(await confirm.isDisabled());
+        assert(await dialog.getByText("unregistered-member · No registered profile in inventory", { exact: true }).isVisible());
+        release();
+        await dialog.getByText("Shared Label · manual-second · Agent IDs: ghost", { exact: true }).waitFor();
+        assert(await dialog.getByText("Shared Label · hermes-root · Agent IDs: ghost", { exact: true }).isVisible());
+        assert.equal(await dialog.getByText("Shared Label · manual-second · Agent IDs: ghost", { exact: true }).count(), 1);
+        assert(await dialog.getByText("constructor · Agent IDs: ghost", { exact: true }).isVisible());
+        assert.doesNotMatch(await dialog.innerText(), /\[native code\]|function Object/);
+        assert.doesNotMatch(await dialog.innerText(), /same-name-no-link|remote-profile|remote-decoy/);
+        await page.waitForFunction(() => !document.querySelector("#go").disabled);
+        await page.setViewportSize({ width: 320, height: 740 });
+        await noOverflow();
+        await click("Cancel");
+        unavailable = true;
+        await card(shared.id).getByRole("button", { name: "Restart", exact: true }).press("Enter");
+        await dialog.getByText("Profile names unavailable. Review the exact registered IDs above.", { exact: true }).waitFor();
+        assert(await dialog.getByText("manual-second · Agent IDs: ghost", { exact: true }).isVisible());
+        assert(await dialog.getByText("constructor · Agent IDs: ghost", { exact: true }).isVisible());
+        assert.doesNotMatch(await dialog.innerText(), /Shared Label|\[native code\]/);
+        await noOverflow();
+        await click("Cancel");
+        unavailable = false;
+        hold = true;
+        let releaseLate, requestedLate;
+        const late = new Promise((resolve) => { releaseLate = resolve; });
+        const lateStarted = new Promise((resolve) => { requestedLate = resolve; });
+        const lateRoute = async (route) => {
+          requestedLate();
+          await late;
+          await route.fulfill({ json: { node: "east", roots: [], labels: { constructor: "Late Name" } } });
+        };
+        const ownerPath = "**/api/hermes/east";
+        await page.route(ownerPath, lateRoute);
+        try {
+          await card(shared.id).getByRole("button", { name: "Restart", exact: true }).press("Enter");
+          await lateStarted;
+          await click("Cancel");
+          await page.goBack();
+          await content.getByRole("heading", { name: "Registered profiles and services" }).waitFor();
+          await page.getByRole("button", { name: "Inspect resource west / remote-profile", exact: true }).press("Enter");
+          const westTitle = content.getByRole("heading", { name: "Machine: west", exact: true });
+          await westTitle.waitFor();
+          const lateResponse = page.waitForResponse((response) => response.url().endsWith("/api/hermes/east"));
+          releaseLate();
+          await lateResponse;
+          assert.equal(await dialog.count(), 0);
+          assert(await westTitle.isVisible());
+          assert.doesNotMatch(await content.innerText(), /Late Name/);
+        } finally {
+          releaseLate();
+          await page.unroute(ownerPath, lateRoute);
+        }
+        assert.deepEqual(writes, []);
+        assert.deepEqual(await read("history"), []);
+        await page.goBack();
+        await content.getByRole("heading", { name: "Registered profiles and services" }).waitFor();
+        await page.getByRole("button", { name: "Inspect resource east / same-name-no-link", exact: true }).press("Enter");
+        assert(await content.getByText("No registered same-machine Hermes unit links", { exact: false }).isVisible());
+      } finally {
+        release();
+      }
+    });
+  },
+);

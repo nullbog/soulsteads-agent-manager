@@ -152,7 +152,21 @@ async function main() {
     await choose().selectOption("atlas");
     assert(await panel.getByText("Current policy resources: user.atlas.", { exact: true }).isVisible());
     await page.locator("#content").getByText("Shared Ω Name", { exact: true }).waitFor();
+    append(remote, [
+      "[[resource]]", 'id = "hermes-observed-gateway"', 'kind = "hermes"',
+      'unit = "fixture-hermes-gateway.service"', 'agents = ["fixture-remote.user.atlas"]',
+    ].join("\n"));
+    await refresh();
+    await option("Shared Ω Name (atlas) · Registered").waitFor({ state: "attached" });
+    await choose().selectOption("atlas");
+    await panel.getByRole("button", { name: "Inspect resource fixture-remote / user.atlas", exact: true }).press("Enter");
+    const linked = page.getByRole("region", { name: "Linked Hermes services", exact: true });
+    await linked.getByRole("heading", { name: "hermes-observed-gateway", exact: true }).waitFor();
+    assert(await linked.getByText("Unit unavailable", { exact: true }).isVisible());
+    assert.equal(await linked.getByRole("button", { name: "Restart", exact: true }).count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    await page.getByRole("button", { name: "Back to results", exact: true }).press("Enter");
+    await option("Shared Ω Name (atlas) · Registered").waitFor({ state: "attached" });
 
     await machine.selectOption(local);
     await option("Local Default (default) · Discovered").waitFor({ state: "attached" });

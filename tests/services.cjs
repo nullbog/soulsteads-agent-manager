@@ -283,6 +283,14 @@ unit='manager-test-${randomBytes(8).toString("hex")}.service'
       "designer must not link to an unassigned unit by service ID",
     );
     assert.match(designer, /No linked Hermes service/);
+    await page.getByRole("button", { name: "Inspect resource lab / north", exact: true }).press("Enter");
+    const linked = content.getByRole("region", { name: "Linked Hermes services", exact: true });
+    await linked.getByRole("heading", { name: "shared", exact: true }).waitFor();
+    assert(await linked.getByText(units[0], { exact: true }).isVisible());
+    assert(await linked.getByText("Running · active/running", { exact: true }).isVisible());
+    assert.equal(await linked.getByRole("heading", { name: "generic-gateway", exact: true }).count(), 0);
+    await page.getByRole("button", { name: "Back to results", exact: true }).press("Enter");
+    await hermesCard("north", "lab · north").waitFor();
     assert.equal(await hermes.getByText(units[0], { exact: true }).count(), 1);
     await page.getByLabel("Machine", { exact: true }).selectOption("west");
     assert.doesNotMatch(

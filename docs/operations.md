@@ -106,6 +106,10 @@ Register the local machine or [connect additional machines](#additional-machines
 
 An unlinked profile is not necessarily stopped. A running gateway is not evidence of an active session, provider availability or working message delivery. **Refresh** samples the registered resources. Rerun the planner locally and review changes when adding profiles.
 
+Use **Inspect resource** from a registered Hermes profile to see its exact observation and same-machine linked services together. If several units link to one profile, choose an exact unit only after verifying its role. A profile with no registered link has unknown service state. A missing configuration marker does not prove that its linked service stopped.
+
+The inspector exposes only actions currently advertised for the exact unit. Before confirming Start, Stop or Restart, review every matching registered profile and the declared IDs for which Manager has no profile. The confirmation shows profile display names when the owning helper can resolve them and always identifies the current resource IDs. It does not establish every affected user or active job. For an unknown result, inspect the current target and the owning application through the Activity receipt before retrying. Continue to use offline staging on the owner machine for changes to policy or service association.
+
 ### OpenClaw and shared components
 
 In **Setup → Register a machine or component**, select **Existing machine** for an installer-created node. Use its machine ID (`local` by default) and the absolute path to its `node.toml`. Select **OpenClaw** and enter the state directory containing `openclaw.json`, not the workspace used for import. For example, after outstanding actions finish, append a reviewed resource like this to the existing policy:

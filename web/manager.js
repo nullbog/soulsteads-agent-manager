@@ -65,6 +65,7 @@
   const sources = { fleet: "agent inventory", apps: "application bindings", history: "activity receipts" };
   const loading = new Set();
   let discovery = null;
+  let inspectedHermes = null;
   let setupDefaults = null;
   let routeIndex = 0;
   let nextRoute = 0;
@@ -212,6 +213,7 @@
     absentBindings.clear();
     loading.clear();
     discovery = null;
+    inspectedHermes = null;
     setupDefaults = null;
     $("discoveryResults").replaceChildren();
     $("overviewMetrics").replaceChildren();
@@ -276,6 +278,7 @@
     lock(true);
     if (tab === "Hermes" && discovery?.node) startDiscovery(discovery.node);
     else discovery = null;
+    inspectedHermes = null;
     $("time").textContent = "Updating inventory…";
     if (!$("shell").hidden) render(tab === "Activity");
     const refreshSource = async (name) => {
@@ -439,6 +442,58 @@
     }
     return area;
   }
+  function isHermesProfile(r) {
+    return r.kind === "hermes" && r.presence !== "unconfigured";
+  }
+  function linkedUnit(profile, unit) {
+    return unit.kind === profile.kind && !!unit.unit &&
+      (unit === profile || unit.agents.some((id) => agentIds(profile).includes(id)));
+  }
+  function affectedHermesProfiles(m, unit) {
+    return m.resources.filter((r) => isHermesProfile(r) && linkedUnit(r, unit));
+  }
+  function ownHermesLabel(labels, id) {
+    if (!labels || !Object.hasOwn(labels, id)) return undefined;
+    const value = labels[id];
+    return typeof value === "string" && value.trim() ? value : undefined;
+  }
+  function serviceImpact(m, unit, labels) {
+    const profiles = affectedHermesProfiles(m, unit);
+    const seen = new Set(profiles.flatMap(agentIds));
+    const unresolved = [...new Set(unit.agents)].filter((id) => !seen.has(id));
+    const section = box("profile-impact", el("strong", "Affected Hermes profiles on this machine"));
+    const list = el("ul");
+    for (const profile of profiles) {
+      const name = ownHermesLabel(labels, profile.id);
+      const ids = [...new Set(agentIds(profile))].join(", ");
+      const identity = name && name !== profile.id ? `${name} · ${profile.id}` : profile.id;
+      list.append(el("li", `${identity} · Agent IDs: ${ids}`));
+    }
+    for (const id of unresolved) list.append(el("li", `${id} · No registered profile in inventory`));
+    section.append(list.childElementCount ? list : text("No registered profile is linked to this unit."));
+    return section;
+  }
+  function refreshImpactNames(m, unit, section) {
+    const selected = intent;
+    $("go").disabled = true;
+    const waiting = text("Checking affected profile names…");
+    section.append(waiting);
+    const current = () => selected === intent && section.isConnected;
+    api(`hermes/${encodeURIComponent(m.id)}`).then((data) => {
+      if (!current()) return;
+      if (data?.node !== m.id || !data.labels || typeof data.labels !== "object" || Array.isArray(data.labels)) {
+        waiting.textContent = "Profile names unavailable. Review the exact registered IDs above.";
+        return;
+      }
+      section.replaceChildren(...serviceImpact(m, unit, data.labels).childNodes);
+    }).catch((error) => {
+      if (!current()) return;
+      if (error.message === "401") logout("Access key not accepted.");
+      else waiting.textContent = "Profile names unavailable. Review the exact registered IDs above.";
+    }).finally(() => {
+      if (current()) $("go").disabled = false;
+    });
+  }
   function confirm(m, r, action) {
     if (busy || intent) return;
     if (Date.now() - readAt > 60000) {
@@ -459,17 +514,27 @@
         ? "Run the registered native check. Only its exit result is reported."
         : `${r.unit} · ${r.service.state}. This affects the entire service, including child processes. Registered agent IDs: ${r.agents.join(", ") || "none listed"}. Check the owning applications for work in progress before continuing.`;
     $("impactApps").replaceChildren();
+    $("go").disabled = false;
+    if (action !== "check" && r.kind === "hermes" && r.unit) {
+      const impact = serviceImpact(m, r);
+      $("impactApps").append(impact);
+      refreshImpactNames(m, r, impact);
+    }
     if (action !== "check")
       $("impactApps").append(
         text("Inventory cannot establish active jobs or every affected user."),
         nativeLinks(m.id, r.id, r, "Current application bindings"),
       );
+    // Keep the action below the complete impact list, including on narrow screens.
+    if (r.kind === "hermes" && r.unit && action !== "check")
+      $("go").setAttribute("aria-describedby", "impactApps");
+    else $("go").removeAttribute("aria-describedby");
     $("go").textContent = "Confirm " + action;
     $("confirm").showModal();
     $("cancel").focus();
   }
   $("go").onclick = async () => {
-    if (!intent || busy) return;
+    if (!intent || busy || $("go").disabled) return;
     const i = intent;
     intent = null;
     $("confirm").close();
@@ -626,7 +691,12 @@
     const label = hermesLabel(m, r);
     const identity = box("item-identity", el("h3", r.id),
       el("small", [m.id, ...r.agents].join(" · ")));
-    if (label && label !== r.id) identity.prepend(el("strong", label, "profile-label"));
+    if (isHermesProfile(r)) {
+      const name = el("strong", label, "profile-label");
+      name.dataset.hermesLabel = r.id;
+      name.hidden = !label || label === r.id;
+      identity.prepend(name);
+    }
     if (agentId && !r.agents.length)
       identity.append(el("small", "Grouped by its own resource ID"));
     const observationsGroup = box("item-observations", box("row", ...observations(r)));
@@ -645,7 +715,7 @@
     }
     const controls = box("row controls");
     for (const app of apps.filter(
-      (a) => a.node === m.id && a.resource === r.id,
+      (a) => a.node === m.id && a.resource === r.id && !absentBindings.has(bindingKey(a)),
     ))
       controls.append(launch(app));
     for (const a of r.actions) {
@@ -665,8 +735,53 @@
       observationsGroup, controls);
   }
   function hermesLabel(m, r) {
-    return r.kind === "hermes" && discovery?.node === m.id
-      ? discovery.data?.labels[r.id] : undefined;
+    if (r.kind !== "hermes") return undefined;
+    const data = (discovery?.node === m.id ? discovery.data : undefined) ??
+      (inspectedHermes?.node === m.id ? inspectedHermes.data : undefined);
+    return ownHermesLabel(data?.labels, r.id);
+  }
+  function fetchInspectedHermes(m) {
+    if (inspectedHermes?.node === m.id) return;
+    const request = { node: m.id };
+    inspectedHermes = request;
+    api(`hermes/${encodeURIComponent(m.id)}`).then((data) => {
+      if (inspectedHermes === request && data.node === m.id) request.data = data;
+    }).catch((error) => {
+      if (inspectedHermes === request && error.message === "401")
+        logout("Access key not accepted.");
+    }).finally(() => {
+      if (inspectedHermes === request && tab === "Machines" &&
+          inspectedMachine?.id === m.id && !intent && request.data) {
+        for (const label of $("content").querySelectorAll("[data-hermes-label]")) {
+          const name = ownHermesLabel(request.data.labels, label.dataset.hermesLabel);
+          label.hidden = !name || name === label.dataset.hermesLabel;
+          label.textContent = name || "";
+        }
+      }
+    });
+  }
+  function renderProfileServices(out, m, profile) {
+    const units = m.resources.filter((unit) => linkedUnit(profile, unit));
+    const section = el("section", null, "profile-services");
+    section.setAttribute("aria-labelledby", "profile-services-title");
+    const title = el("h2", "Linked Hermes services");
+    title.id = "profile-services-title";
+    section.append(title);
+    if (!units.length) {
+      section.append(text("No registered same-machine Hermes unit links to this profile. Its running state is unknown."));
+    } else {
+      section.append(text(units.length > 1
+        ? "Multiple linked units. Verify ownership and routing before choosing one."
+        : "This link comes from the current machine policy."));
+      section.append(text("A running service does not establish profile readiness or session recovery."));
+      // The profile row above owns controls for a unit registered on that same resource.
+      if (units.includes(profile))
+        section.append(text(`${profile.unit} · Attached to this profile resource. See its observation and actions above.`));
+      const separate = units.filter((unit) => unit !== profile);
+      if (separate.length)
+        section.append(directory(separate.map((r) => resource({ m, r })), ["Resource", "Product", "Observation", "Actions"]));
+    }
+    out.append(section);
   }
   function manualHermes(node) {
     navigate("Setup", () => { setupDefaults = { node, kind: "hermes" }; });
@@ -891,6 +1006,10 @@
       const matches = target ? m.resources.filter((r) => r.id === target) : m.resources;
       paginate(matches.map((r) => ({ m, r })), (rows) => grid(rows.map(resource)),
         target ? "This resource is absent from the current inventory." : "No resources reported.");
+      if (target && matches[0] && isHermesProfile(matches[0])) {
+        fetchInspectedHermes(m);
+        renderProfileServices(out, m, matches[0]);
+      }
       if (target)
         out.append(btn("View all machine resources", () => {
           inspectedMachine.target = "";
@@ -1211,10 +1330,7 @@
         const stateRoots = selected.filter((r) => r.presence !== "unconfigured");
         const linked = new Set(selected.filter((r) => r.unit));
         for (const r of stateRoots) {
-          const ids = agentIds(r);
-          const links = units.filter(
-            (u) => u === r || u.agents.some((id) => ids.includes(id)),
-          );
+          const links = units.filter((u) => linkedUnit(r, u));
           for (const link of links) linked.add(link);
           entries.push({ m, r, links, label: roots });
         }

@@ -905,6 +905,21 @@ dialog::backdrop {
 dialog h2 {
   margin-top: 0;
 }
+.profile-services {
+  margin-top: 20px;
+}
+.profile-services > p,
+.profile-services > details {
+  margin: 8px 0;
+}
+.profile-impact {
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.profile-impact ul {
+  margin-block: 6px 12px;
+  padding-inline-start: 24px;
+}
 
 #confirm > .row:last-child {
   justify-content: flex-end;
