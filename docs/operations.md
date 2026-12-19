@@ -4,7 +4,7 @@
 
 Optional fleet management for independent agent machines. Stopping Manager does not stop agents, own their sessions, change routing or replace their native tools.
 
-Use **Setup** for guided registration, new Homes, Hermes import, backup, recovery and moves. [Read the onboarding and recovery guide](../RECOVERY.md) before moving data. Setup generates local operator instructions; the browser cannot read or transfer your agent files.
+Use **Setup** for guided registration, new Homes, Hermes import, backup, recovery and moves. [Read the onboarding and recovery guide](recovery.md) before moving data. Setup generates local operator instructions; the browser cannot read or transfer your agent files.
 
 ## Start the web console
 

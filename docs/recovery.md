@@ -1,6 +1,6 @@
 # Onboarding, migration and recovery
 
-In **Setup**, choose a task and replace the sample values. Generated instructions are local to this tab. Review them before running them in a private terminal on the indicated machine. The browser, node grant and SSH service key cannot perform filesystem transfers. For first startup see the [console guide](docs/operations.md#start-the-web-console).
+In **Setup**, choose a task and replace the sample values. Generated instructions are local to this tab. Review them before running them in a private terminal on the indicated machine. The browser, node grant and SSH service key cannot perform filesystem transfers. For first startup see the [console guide](operations.md#start-the-web-console).
 
 ## Bring an agent
 
