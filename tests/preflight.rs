@@ -11,8 +11,12 @@ use std::{
 };
 
 fn check(dir: &Path, port: Option<&str>) -> Output {
+    check_with("check-inventory", dir, port)
+}
+
+fn check_with(subcommand: &str, dir: &Path, port: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-agent-manager"));
-    cmd.arg("check-fleet").arg(dir);
+    cmd.arg(subcommand).arg(dir);
     if let Some(port) = port {
         cmd.args(["--port", port]);
     }
@@ -32,8 +36,8 @@ fn check(dir: &Path, port: Option<&str>) -> Output {
         }
     };
     let _ = child.kill();
-    child.wait().expect("reap check-fleet child");
-    panic!("check-fleet {failure}");
+    child.wait().expect("reap inventory check");
+    panic!("{subcommand} {failure}");
 }
 
 fn private_root() -> tempfile::TempDir {
@@ -120,6 +124,10 @@ fn check_fleet_is_offline_and_leaves_no_activity_state() {
         "{}",
         String::from_utf8_lossy(&report.stderr)
     );
+    let alias = check_with("check-fleet", dir, Some(&console_port));
+    assert_eq!(alias.status, report.status);
+    assert_eq!(alias.stdout, report.stdout);
+    assert_eq!(alias.stderr, report.stderr);
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
         "preflight connected to the occupied console port"

@@ -108,7 +108,7 @@ embed=true
     assert.equal(
       await page.locator("#signin .mark svg").count(),
       1,
-      "Manager fleet mark",
+      "Manager inventory mark",
     );
     assert.equal(
       await page

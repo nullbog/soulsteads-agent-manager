@@ -46,7 +46,8 @@ enum Command {
     /// Read a single request on stdin, using only local grants.
     Node { config: PathBuf },
     /// Check the console configuration and local policies offline, without contacting SSH nodes.
-    CheckFleet {
+    #[command(alias = "check-fleet")]
+    CheckInventory {
         root: PathBuf,
         /// Intended console port, used to check app origins.
         #[arg(long, default_value_t = 7810, value_parser = clap::value_parser!(u16).range(1..))]
@@ -78,7 +79,7 @@ async fn main() -> Result<()> {
             sha256,
             cli,
         } => recovery::restore(&archive, &home, &sha256, &cli)?,
-        Command::CheckFleet { root, port } => web::check_fleet(root, port)?,
+        Command::CheckInventory { root, port } => web::check_fleet(root, port)?,
         Command::Serve { root, port } => web::serve(root, port).await?,
         Command::Node { config } => {
             let mut bytes = Vec::new();

@@ -229,7 +229,7 @@ function setupGuide(out, products) {
         "1 · Review the node policy",
         "Wait for pending actions to finish before editing policy or restarting Manager. " +
           (existing
-            ? `On ${v.node}, confirm ${v.policy} is the policy already used by the fleet entry or SSH helper. Keep its existing top-level id and resources. Confirm the machine ID matches, then append only this resource. Choose an unused resource ID and do not add a second entry for the same service.`
+            ? `On ${v.node}, confirm ${v.policy} is the policy already used by the machine entry or SSH helper. Keep its existing top-level id and resources. Confirm the machine ID matches, then append only this resource. Choose an unused resource ID and do not add a second entry for the same service.`
             : `Install the product and helper first. For a new machine, create the private policy at ${v.policy} with this top-level id and resource. Do not overwrite an existing policy.`) +
           (v.unit ? " For a shared service, list all linked agent IDs in one entry." : "") +
           (v.kind === "openclaw" && v.location
@@ -239,7 +239,7 @@ function setupGuide(out, products) {
       );
       if (existing) {
         step(
-          "2 · Keep the existing fleet machine",
+          "2 · Keep the existing machine entry",
           app
             ? "Review and add only this app binding to the active fleet.toml. Keep the existing machine entry, avoid duplicate app bindings, and use a separate app origin."
             : "Leave fleet.toml unchanged. Do not add another machine entry.",

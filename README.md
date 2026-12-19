@@ -29,4 +29,4 @@ The [installer](docs/service.md#first-install) builds the app and starts a priva
 - [Import a Hermes profile or back up an Agent Home](docs/recovery.md)
 - <a id="development-checks"></a>[Run development checks](docs/operations.md#development-checks)
 
-[Apache 2.0](LICENSE) · Copyright © 2026 Scott Glover
+[Apache 2.0](LICENSE)

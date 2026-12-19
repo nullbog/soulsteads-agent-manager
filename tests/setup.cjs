@@ -211,7 +211,7 @@ test("other components accept just a port or a port plus observations", async (t
   assert.equal((await api(url, "apps"))[0].url, "https://fixture.invalid/");
 });
 
-test("add to an installed machine without repeating its node or fleet identity", async (t) => {
+test("add to an installed machine without repeating its node or machine identity", async (t) => {
   const { field, plan, blocks, build } = await setup(t);
   const scope = field("Machine registration");
   assert.equal(await scope.count(), 1, "Setup needs a way to add to an existing machine");

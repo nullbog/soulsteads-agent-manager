@@ -10,7 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const { test } = require("node:test");
-const { chromium } = require("playwright");
+const playwright = require("playwright");
 
 async function consoleUrl(manager) {
   const lines = createInterface({ input: manager.stdout });
@@ -38,7 +38,7 @@ async function stop(manager) {
   }
 }
 
-async function withFleet(run) {
+async function withFleet(run, { scale = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sam-agents-"));
   const cwd = process.cwd();
   const key = randomBytes(32).toString("hex");
@@ -83,7 +83,7 @@ async function withFleet(run) {
     const unit = () => `sam-fixture-${randomBytes(8).toString("hex")}.service`;
     const oc = (id, fields) => ({ id, kind: "openclaw", ...fields });
     const support = (id, kind, agents) => ({ id, kind, port, agents });
-    policy("east", [
+    const east = [
       oc("atlas", {
         path: present,
         unit: `atlas-${unit()}`,
@@ -118,7 +118,14 @@ async function withFleet(run) {
       support("chat", "messaging", ["atlas"]),
       support("model-router", "router", ["atlas"]),
       support("atlas-similar", "messaging", ["atlas-test"]),
-    ]);
+      ...Array.from({ length: scale ? 62 : 0 }, (_, i) => ({
+        id: `lab-resource-${String(i).padStart(2, "0")}`,
+        kind: "router",
+        path: path.join(present, "config.yaml"),
+        agents: [`runner-${i}`],
+      })),
+    ];
+    policy("east", east);
     policy("west", [
       oc("west-root", { path: present, agents: ["atlas"] }),
       oc("west-ghost", { unit: unit(), agents: ["ghost"] }),
@@ -134,7 +141,7 @@ async function withFleet(run) {
       ["east", "west", "offline", "idle"]
         .map(
           (id) =>
-            `[[machine]]\nid = "${id}"\nlocal = ${JSON.stringify(path.join(root, id + ".toml"))}`,
+            `[[machine]]\nid = "${id}"\ngroup = "${id === "east" || id === "offline" ? "production" : "lab"}"\nlocal = ${JSON.stringify(path.join(root, id + ".toml"))}`,
         )
         .concat(
           `[[app]]\nnode = "east"\nresource = "chat"\nname = "Atlas Chat"\nurl = "${appUrl}"\nembed = true`,
@@ -162,9 +169,12 @@ async function withFleet(run) {
       },
     });
     const url = await consoleUrl(manager);
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM,
-      chromiumSandbox: true,
+    const engine = process.env.MANAGER_BROWSER || "chromium";
+    browser = await playwright[engine].launch({
+      ...(engine === "chromium" ? {
+        executablePath: process.env.CHROMIUM,
+        chromiumSandbox: true,
+      } : {}),
       env: { HOME: root, PATH: "/usr/bin:/bin", TMPDIR: "/proc/self/cwd" },
     });
     const page = await browser.newPage({
@@ -188,6 +198,7 @@ async function withFleet(run) {
     await page
       .getByRole("heading", { name: "Overview", exact: true })
       .waitFor();
+    await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
     const content = page.locator("#content");
     const heading = (name) => page.getByRole("heading", { name, exact: true });
     const card = (id, scope) => {
@@ -215,6 +226,14 @@ async function withFleet(run) {
         path.join(root, "west.toml"),
         path.join(root, "west-offline.toml"),
       );
+    function updateChat(state) {
+      if (state === "offline") fs.unlinkSync(path.join(root, "east.toml"));
+      else if (state === "removed") policy("east", east.filter((r) => r.id !== "chat"));
+      else if (state === "missing") policy("east", east.map((r) => r.id === "chat"
+        ? { ...r, path: path.join(missing, "chat-config.json") }
+        : r));
+      else policy("east", east);
+    }
     await run({
       page,
       click,
@@ -224,6 +243,13 @@ async function withFleet(run) {
       noOverflow,
       read,
       loseWestPolicy,
+      updateChat,
+      signIn: async () => {
+        await page.getByLabel("Access key").fill(key);
+        await click("Sign in");
+        await page.locator("#shell").waitFor();
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      },
     });
     assert.deepEqual(errors, [], "uncaught page errors");
   } finally {
@@ -242,19 +268,19 @@ async function withFleet(run) {
 }
 
 test(
-  "OpenClaw fleet keeps roots, units and probes scoped to the reporting machine",
+  "OpenClaw keeps roots, units and probes scoped to the reporting machine",
   { timeout: 30000 },
   async () => {
     await withFleet(
       async ({ page, click, content, heading, card, noOverflow }) => {
         assert.equal(
           await page
-            .getByRole("button", { name: "OpenClaw fleet", exact: true })
+            .getByRole("button", { name: "OpenClaw", exact: true })
             .count(),
           1,
-          "missing OpenClaw fleet navigation",
+          "missing OpenClaw navigation",
         );
-        await click("OpenClaw fleet");
+        await click("OpenClaw");
         assert.equal(
           await content
             .getByRole("heading", { name: "State roots", exact: true })
@@ -311,17 +337,17 @@ test(
         assert.match(await card("closed-probe").innerText(), /TCP unavailable/);
         assert.equal(await heading("generic-gateway").count(), 0);
         assert.equal(await heading("hermes-unit").count(), 0);
-        await page.getByLabel("Search fleet").fill("atlas-sam-fixture-");
+        await page.getByLabel("Search inventory").fill("atlas-sam-fixture-");
         assert.equal(await heading("atlas").count(), 1);
         assert.equal(await heading("shared-openclaw").count(), 1);
-        await page.getByLabel("Search fleet").fill("");
+        await page.getByLabel("Search inventory").fill("");
         await page.getByLabel("Machine", { exact: true }).selectOption("west");
         assert.equal(await heading("atlas").count(), 0);
         assert.equal(await heading("west-root").count(), 1);
         assert.doesNotMatch(await content.innerText(), /offline.*unavailable/i);
         await noOverflow();
         await page.getByLabel("Machine", { exact: true }).selectOption("");
-        await click("Hermes fleet");
+        await click("Hermes");
         assert.match(
           await content.innerText(),
           /Only Hermes services \(kind="hermes"\) can link to profiles/,
@@ -359,7 +385,7 @@ test(
       }) => {
         const machine = page.getByLabel("Machine", { exact: true });
         const product = page.getByLabel("Product", { exact: true });
-        const query = page.getByLabel("Search fleet");
+        const query = page.getByLabel("Search inventory");
         await click("Agents");
         await machine.selectOption("east");
         await product.selectOption("openclaw");
@@ -387,7 +413,7 @@ test(
         assert.match(await content.innerText(), /exact logical ID/i);
         assert.match(
           await content.innerText(),
-          /offline.*Inventory unavailable.*unknown/i,
+          /Inventory unavailable\s+offline.*unknown/i,
         );
         assert.equal(await machine.isVisible(), false);
         assert.equal(await product.isVisible(), false);
@@ -450,17 +476,14 @@ test(
           "refresh after action preserves inspection",
         );
         await click("Back to agents");
-        assert.equal(await machine.inputValue(), "");
-        assert.equal(await product.inputValue(), "");
-        assert.equal(await query.inputValue(), "");
-        assert(
-          await page
-            .getByRole("button", { name: "Inspect agent Atlas", exact: true })
-            .isVisible(),
-        );
+        await inspect.waitFor();
+        assert.equal(await machine.inputValue(), "east");
+        assert.equal(await product.inputValue(), "openclaw");
+        assert.equal(await query.inputValue(), "atlas");
         assert(
           await inspect.evaluate((button) => button === document.activeElement),
         );
+        await click("Clear filters");
         await page
           .getByRole("button", { name: "Inspect agent Atlas", exact: true })
           .click();
@@ -475,13 +498,14 @@ test(
         assert(await heading("Agent: Atlas").isVisible());
         assert.match(
           await content.innerText(),
-          /west.*Inventory unavailable.*unknown/i,
+          /Inventory unavailable\s+offline, west.*unknown|Inventory unavailable\s+west, offline.*unknown/i,
         );
         assert.equal(await heading("case-decoy").count(), 0);
         await click("Back to agents");
+        await heading("Atlas").waitFor({ state: "hidden" });
         assert(
           await page
-            .getByRole("button", { name: "Agents", exact: true })
+            .getByRole("heading", { name: "Agents", exact: true })
             .evaluate((b) => b === document.activeElement),
         );
         await inspect.click();
@@ -496,5 +520,275 @@ test(
         );
       },
     );
+  },
+);
+
+test(
+  "Inventory triage pages across reporting hosts and keeps approved routes across Back and reload",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, content, heading, noOverflow, signIn, read }) => {
+      await page.setViewportSize({ width: 320, height: 740 });
+      await content.getByText("1–36 of 87", { exact: true }).waitFor();
+      assert.equal(await content.locator(".card").count(), 36);
+      await page.getByRole("button", { name: "Next page" }).press("Enter");
+      await content.getByText("37–72 of 87", { exact: true }).waitFor();
+      assert.equal(await content.locator(".card").count(), 36);
+      await noOverflow();
+      const group = page.getByRole("combobox", { name: "Group" });
+      const query = page.getByRole("searchbox");
+      await group.selectOption("production");
+      await page.getByRole("button", { name: "View unavailable machines" }).press("Enter");
+      await content.getByRole("button", { name: "Inspect machine offline" }).press("Enter");
+      await heading("Machine: offline").waitFor();
+      assert.match(await content.innerText(), /Resource and service states unknown/);
+      assert.doesNotMatch(page.url(), /offline|production|east/);
+      await page.goBack();
+      assert.equal(await group.inputValue(), "production");
+      assert.equal(await page.getByRole("combobox", { name: "Inventory findings" }).inputValue(), "offline");
+      await click("Clear filters");
+      await click("Agents");
+      await query.fill("atlas-test");
+      await page.getByRole("button", { name: "Inspect agent atlas-test" }).press("Enter");
+      await heading("Agent: atlas-test").waitFor();
+      assert.doesNotMatch(page.url(), /atlas|token|ticket/);
+      await page.goBack();
+      assert.equal(await query.inputValue(), "atlas-test");
+      assert.equal(await page.getByRole("button", { name: "Inspect agent atlas-test" }).evaluate(
+        (button) => button === document.activeElement,
+      ), true);
+      await page.reload();
+      await signIn();
+      await heading("Agents").waitFor();
+      assert.equal(await query.inputValue(), "");
+      assert.deepEqual(await read("history"), []);
+      await noOverflow();
+    }, { scale: true });
+  },
+);
+
+test(
+  "Partial fetch failures preserve available views and policy removal differs from offline or missing",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, content, card, updateChat, read }) => {
+      const refresh = async () => {
+        await click("Refresh");
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      };
+      const open = () => page.getByRole("button", { name: "Open Atlas Chat", exact: true });
+      const binding = () => card("Atlas Chat");
+      await click("Applications");
+      assert(await open().isVisible());
+      updateChat("offline");
+      await refresh();
+      assert(await binding().getByText("Inventory unavailable", { exact: true }).isVisible());
+      assert(await open().isVisible());
+      updateChat("removed");
+      await refresh();
+      assert(await binding().getByText("Resource absent", { exact: true }).isVisible());
+      assert.equal(await open().count(), 0);
+      updateChat("offline");
+      await refresh();
+      assert(await binding().getByText("Resource absent at last report", { exact: true }).isVisible());
+      assert.equal(await open().count(), 0);
+      updateChat("missing");
+      await refresh();
+      assert(await binding().getByText("Resource reported", { exact: true }).isVisible());
+      assert(await open().isVisible());
+      await click("Overview");
+      await page.getByRole("button", { name: /^Path findings/ }).press("Enter");
+      assert(await card("chat").getByText("Path missing", { exact: true }).isVisible());
+      await click("Clear filters");
+
+      const unavailable = (route) => route.fulfill({ status: 503, body: "fixture unavailable" });
+      await page.route("**/api/history", unavailable);
+      await refresh();
+      assert(await page.getByText("Unavailable: activity receipts. Refresh to check again.", { exact: true }).isVisible());
+      await click("Applications");
+      assert(await open().isVisible());
+      await click("Activity");
+      assert(await content.getByText("Activity receipts unavailable.", { exact: true }).isVisible());
+      await page.unroute("**/api/history", unavailable);
+      await page.route("**/api/fleet", unavailable);
+      await refresh();
+      await click("Applications");
+      assert(await open().isVisible());
+      await click("Overview");
+      assert(await content.getByText("No current observations.", { exact: true }).isVisible());
+      assert.equal(await content.getByRole("button", { name: "Check", exact: true }).count(), 0);
+      await page.unroute("**/api/fleet", unavailable);
+      await refresh();
+      assert(await card("chat").isVisible());
+      assert.deepEqual(await read("history"), []);
+
+      await page.route("**/api/apps", (route) => route.fulfill({ status: 401 }));
+      await refresh();
+      await page.getByText("Access key not accepted.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#content").textContent(), "");
+    });
+  },
+);
+
+test(
+  "Native recovery stays usable while inventory is pending and service status does not authorize a job",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, content, card, read }) => {
+      const observations = await read("fleet");
+      const east = observations.find((m) => m.id === "east");
+      const unit = east.resources.find((r) => r.id === "shared-openclaw");
+      unit.service = {
+        state: "active", sub: "running", pid: 1234, invocation: "f".repeat(32),
+        uptime_seconds: 45, restarts: 0, unit_file_state: "enabled",
+      };
+      unit.actions = ["restart"];
+      const syntheticReceipts = [
+        {
+          ticket: "00000000-0000-4000-8000-000000000001",
+          time: 1730000000, node: "east", id: unit.id, revision: unit.revision,
+          action: "restart", outcome: "unknown",
+        },
+      ];
+      const writes = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST") writes.push(request.url());
+      });
+      let unblock;
+      const pending = new Promise((resolve) => { unblock = resolve; });
+      await page.route("**/api/fleet", async (route) => {
+        await pending;
+        await route.fulfill({ json: observations });
+      });
+      await page.route("**/api/history", (route) => route.fulfill({ json: syntheticReceipts }));
+      await click("Refresh");
+      try {
+        await click("Applications");
+        assert(await page.getByRole("button", { name: "Open Atlas Chat", exact: true }).isVisible());
+        assert(await page.getByText("Updating inventory…", { exact: true }).isVisible());
+        await click("Activity");
+        await page.getByRole("combobox", { name: "Outcome" }).selectOption("unknown");
+        await content.getByText("Inspect the current target and owning application before retrying.", { exact: true }).waitFor();
+        assert.match(page.url(), /view=activity.*outcome=unknown/);
+      } finally {
+        unblock();
+      }
+      await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      await page.getByText("Receipt", { exact: true }).press("Enter");
+      await page.getByRole("link", { name: /^Atlas Chat · east \/ chat/ }).waitFor();
+      assert(await content.getByText("Recovery links use current registrations.", { exact: true }).isVisible());
+      await click("Inspect current target");
+      await card("shared-openclaw").getByRole("button", { name: "Restart", exact: true }).press("Enter");
+      const confirm = page.getByRole("dialog", { name: "Restart east / shared-openclaw?" });
+      assert.match(await confirm.innerText(), /Registered agent IDs: atlas, other/);
+      assert.match(await confirm.innerText(), /Inventory cannot establish active jobs/);
+      const recovery = confirm.getByRole("link", { name: /^Atlas Chat · east \/ chat/ });
+      assert.equal(await recovery.getAttribute("target"), "_blank");
+      await click("Cancel");
+      await confirm.waitFor({ state: "hidden" });
+      await page.evaluate(() => {
+        const now = Date.now();
+        Date.now = () => now + 90_000;
+      });
+      await card("shared-openclaw").getByRole("button", { name: "Restart", exact: true }).press("Enter");
+      assert.match(await page.locator("#notice").innerText(), /Refresh the inventory before acting/);
+      assert.equal(await confirm.count(), 0);
+      assert.deepEqual(writes, []);
+      assert.deepEqual(await read("history"), []);
+    });
+  },
+);
+
+test(
+  "Agent inventory naming reaches navigation, search, and setup",
+  { timeout: 15000 },
+  async () => {
+    await withFleet(async ({ page, click }) => {
+      const oldTerm = /\bfleet\b/gi;
+      const check = async () => {
+        const visible = await page.locator("body").innerText();
+        assert.doesNotMatch(visible.replaceAll("fleet.toml", ""), oldTerm);
+        const labels = await page.locator("[aria-label]:visible").evaluateAll((elements) =>
+          elements.map((e) => e.getAttribute("aria-label")).join("\n"),
+        );
+        assert.doesNotMatch(labels, oldTerm);
+      };
+      assert(await page.getByRole("navigation", { name: "Agent inventory" }).isVisible());
+      assert(await page.getByRole("searchbox", { name: "Search inventory" }).isVisible());
+      for (const view of ["Overview", "Hermes", "OpenClaw", "Agents", "Machines", "Services", "Applications", "Activity", "Setup"]) {
+        await click(view);
+        await check();
+      }
+    });
+  },
+);
+
+test(
+  "An open Activity receipt retains disclosure, scroll, and keyboard focus after inventory completes",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, content, read }) => {
+      const inventory = await read("fleet");
+      const removedChat = structuredClone(inventory);
+      const east = removedChat.find((m) => m.id === "east");
+      east.resources = east.resources.filter((r) => r.id !== "chat");
+      const receipt = (n, id = "shared-openclaw") => ({
+        ticket: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+        time: 1730000000 + n, node: "east", id, revision: "a".repeat(64),
+        action: "restart", outcome: "unknown",
+      });
+      const history = Array.from({ length: 12 }, (_, i) => receipt(12 - i));
+      await page.route("**/api/history", (route) => route.fulfill({ json: history }));
+      await click("Activity");
+      const focused = (locator) => locator.evaluate((e) => e === document.activeElement);
+      let watched;
+      for (const [status, data] of [[200, inventory], [503, null], [200, removedChat]]) {
+        let release;
+        const wait = new Promise((resolve) => { release = resolve; });
+        const pending = (route) => wait.then(() => status === 200
+          ? route.fulfill({ json: data })
+          : route.fulfill({ status, body: "fixture unavailable" }));
+        await page.route("**/api/fleet", pending);
+        try {
+          await click("Refresh");
+          await page.getByText("Updating inventory…", { exact: true }).waitFor();
+          watched = content.locator("details").filter({ hasText: history[6].ticket });
+          await watched.locator("summary").waitFor();
+          if (!(await watched.evaluate((d) => d.open))) await watched.locator("summary").press("Enter");
+          const inspect = watched.getByRole("button", { name: "Inspect current target" });
+          await inspect.focus();
+          await inspect.evaluate((e) => e.scrollIntoView({ block: "center" }));
+          const offset = await inspect.evaluate((e) => e.getBoundingClientRect().top);
+          release();
+          await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+          assert(await watched.evaluate((d) => d.open));
+          assert(await focused(inspect));
+          const newOffset = await inspect.evaluate((e) => e.getBoundingClientRect().top);
+          assert(Math.abs(newOffset - offset) <= 1, `Receipt shifted from ${offset} to ${newOffset}`);
+          assert.equal(await watched.getByRole("link", { name: /^Atlas Chat ·/ }).count(), data === inventory ? 1 : 0);
+        } finally {
+          release();
+          await page.unroute("**/api/fleet", pending);
+        }
+      }
+      const other = content.locator("details").filter({ hasText: history[5].ticket }).locator("summary");
+      let release;
+      const wait = new Promise((resolve) => { release = resolve; });
+      const completion = (route) => wait.then(() => route.fulfill({ json: inventory }));
+      await page.route("**/api/fleet", completion);
+      try {
+        await click("Refresh");
+        await page.getByText("Updating inventory…", { exact: true }).waitFor();
+        await other.focus();
+        release();
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+        assert(await focused(other));
+        assert(await watched.evaluate((d) => d.open));
+      } finally {
+        release();
+        await page.unroute("**/api/fleet", completion);
+      }
+      assert.deepEqual(await read("history"), []);
+    });
   },
 );

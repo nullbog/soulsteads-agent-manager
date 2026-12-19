@@ -156,7 +156,7 @@ def fleet(url, token, remote_online):
     rows = api(url, token, "fleet")
     require([(m["id"], m["transport"], m["online"]) for m in rows] == [
         ("fixture-local", "local", True), ("fixture-remote", "ssh", remote_online),
-    ], "unexpected fleet IDs, transports or online states")
+    ], "unexpected machine IDs, transports or online states")
     local, remote = (m["resources"] for m in rows)
     require([(r["id"], r["kind"], r["presence"], r["actions"]) for r in local]
             == [("local-marker", "gateway", "present", [])], "wrong local inventory")
@@ -296,7 +296,7 @@ def exercise(root):
                     "SSH did not honor the forced Manager Node command")
             local, remote = fleet(url, token, remote_online=True)
             require(local == baseline and node["resources"] == remote,
-                    "forced and fleet inventories do not agree")
+                    "forced-command and console inventories do not agree")
             require(not calls.exists() and api(url, token, "history") == [],
                     "unexpected check or Activity before dispatch")
             intent = dict(ticket=str(uuid.uuid4()), node="fixture-remote", id="synthetic-home",
@@ -358,7 +358,7 @@ def run_isolated():
                                  "--inside", SANDBOX], timeout=150, check=False)
     require(not root.exists(), "temporary fixture files remain")
     require(result.returncode == 0, f"isolated test exited {result.returncode}; fixture removed")
-    print("PASS: pinned and forced SSH, local/remote fleet and disconnect, native offline Home "
+    print("PASS: pinned and forced SSH, local and remote inventories and disconnect, native offline Home "
           "check, exact Activity across restart, duplicate rejection; workers stopped, "
           "listeners closed, fixture removed")
 

@@ -29,7 +29,7 @@
         </div>
         <p class="kicker">Soulsteads</p>
         <h1>Agent Manager</h1>
-        <p>Connect to your private fleet.</p>
+        <p>Sign in to view your private agent inventory.</p>
         <label for="key">Access key</label
         ><input autocomplete="off" type="password" id="key" required /><button
           class="primary"
@@ -66,19 +66,20 @@
           ></span>
           <div>Soulsteads<small>Agent Manager</small></div>
         </div>
-        <nav aria-label="Fleet"></nav>
+        <nav aria-label="Agent inventory"></nav>
         <button id="logout">Sign out</button>
       </aside>
       <main>
+        <a class="skip-link" id="skip" href="#content">Skip to results</a>
         <header>
           <div>
             <div class="kicker">
-              Fleet / <span id="scope">All machines</span>
+              Agent inventory / <span id="scope">All machines</span>
             </div>
-            <h1 id="title"></h1>
+            <h1 id="title" tabindex="-1"></h1>
           </div>
           <div id="tools">
-            <span id="time"></span><button id="refresh">Refresh</button>
+            <span id="time" aria-live="polite"></span><button id="refresh">Refresh</button>
           </div>
         </header>
         <p id="notice" role="status"></p>
@@ -86,18 +87,23 @@
           <input
             type="search"
             id="query"
-            aria-label="Search fleet"
+            aria-label="Search inventory"
             placeholder="Search agents, services, groups…"
-          /><select aria-label="Machine" id="machine"></select
+          /><select aria-label="Group" id="group"></select>
+          <select aria-label="Machine" id="machine"></select
           ><select aria-label="Product" id="product"></select>
+          <select aria-label="Inventory findings" id="finding" hidden></select>
           <select aria-label="Service state" id="serviceState" hidden></select>
+          <select aria-label="Outcome" id="outcome" hidden></select>
+          <button type="button" id="resetFilters">Clear filters</button>
         </div>
-        <div id="content"></div>
+        <div id="content" tabindex="-1"></div>
       </main>
     </div>
     <dialog id="confirm" aria-labelledby="question">
       <h2 id="question"></h2>
       <p id="impact"></p>
+      <div id="impactApps"></div>
       <div class="row">
         <button id="cancel">Cancel</button
         ><button class="primary" id="go"></button>

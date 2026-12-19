@@ -225,7 +225,7 @@ unit='manager-test-${randomBytes(8).toString("hex")}.service'
     });
     for (const label of ["Gateway", "west · gateway-only", genericGatewayUnit])
       assert(await genericGateway.getByText(label, { exact: true }).isVisible());
-    await click("Hermes fleet");
+    await click("Hermes");
     const hermes = content;
     const hermesCard = (id, scope) =>
       hermes

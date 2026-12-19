@@ -10,7 +10,7 @@ With Git and SSH read access to the repository, clone `main` and run the install
 git clone --depth 1 --branch main git@github.com:soulsteads/soulsteads-agent-manager.git && bash soulsteads-agent-manager/install.sh
 ```
 
-Already cloned? Run `bash install.sh` from a trusted checkout as the account that will manage the fleet, without `sudo`. The [installer](../install.sh) needs Bash, curl and OpenSSL. To build the locked Rust project from source, it also needs stable Rust (1.89 or later) and a C compiler. Use an owned, physical home path with letters, digits, `/`, `.`, `_` or `-`, trusted configuration directories, and no concurrent setup or configuration changes.
+Already cloned? Run `bash install.sh` from a trusted checkout as the account that will manage the inventory, without `sudo`. The [installer](../install.sh) needs Bash, curl and OpenSSL. To build the locked Rust project from source, it also needs stable Rust (1.89 or later) and a C compiler. Use an owned, physical home path with letters, digits, `/`, `.`, `_` or `-`, trusted configuration directories, and no concurrent setup or configuration changes.
 
 - **Linux:** requires a running systemd user manager. Installs `soulsteads-agent-manager.service` under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`. The installer checks that this directory is in the running user manager’s unit search path before writing files. If that check fails, make sure your shell and the user manager agree on `XDG_CONFIG_HOME`. After writing the unit, the installer refuses to enable or start it if systemd reports any drop-ins or cannot confirm that none apply. It leaves the unit, state and overrides intact for review. On success the service starts now and when the user manager starts. The installer does not enable lingering.
 - **macOS:** run from a logged-in desktop session. Installs `~/Library/LaunchAgents/com.soulsteads.agent-manager.plist` and loads it into your GUI session. It starts again at login. This runs Manager itself; it does not grant Manager control of other LaunchAgents.
@@ -42,7 +42,7 @@ To update the CLI, run `brew upgrade --fetch-HEAD soulsteads/manager/soulsteads-
 
 Open the printed address, normally `http://127.0.0.1:7810/`. Open `~/.soulsteads-agent-manager/key` privately and paste its contents into the console. Never put it in a URL, command argument, chat or ticket. On a remote server, use a private SSH tunnel with the same loopback port on each end.
 
-The installer checks a stable process ID, the sign-in page and rejection of unauthenticated fleet requests. After sign-in, confirm that **local** reports one resource, **console**. This checks Manager’s TCP port only. No agent, profile or remote machine is discovered automatically.
+The installer checks a stable process ID, the sign-in page and rejection of unauthenticated inventory requests. After sign-in, confirm that **local** reports one resource, **console**. This checks Manager’s TCP port only. No agent, profile or remote machine is discovered automatically.
 
 All state is under `~/.soulsteads-agent-manager` (0700): `key` (0600), `bin/soulsteads-agent-manager`, `node.toml`, `fleet.toml` and `activity.db`. The service runs independently of your checkout. For CLI use, add `~/.soulsteads-agent-manager/bin` to your shell’s PATH.
 
@@ -85,4 +85,4 @@ To unload for this session: `launchctl bootout "gui/$(id -u)/com.soulsteads.agen
 
 The script is for a first install, not upgrades. It refuses existing state or a conflicting service. If setup fails after writing files, a job may already be running. Check service status and the port first. Stop and unload only your Manager job. Preserve the private state and service definition before making changes. Never discard the key, configuration or activity history to get past a setup error.
 
-For a binary upgrade, wait for pending actions, stop the service and preserve the old executable, private state and service definition. Replace the service copy with a compatible build at the same path with mode 0700, then resume the service. Verify sign-in and fleet status again. If you need to revert, stop it and restore the preserved compatible version and state before resuming.
+For a binary upgrade, wait for pending actions, stop the service and preserve the old executable, private state and service definition. Replace the service copy with a compatible build at the same path with mode 0700, then resume the service. Verify sign-in and inventory status again. If you need to revert, stop it and restore the preserved compatible version and state before resuming.

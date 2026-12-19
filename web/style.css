@@ -195,6 +195,18 @@ main {
   overflow-wrap: anywhere;
   min-width: 0;
 }
+.skip-link {
+  position: fixed;
+  inset: 8px auto auto 8px;
+  z-index: 1;
+  transform: translateY(-200%);
+  background: white;
+  padding: 10px 14px;
+  border-radius: 8px;
+}
+.skip-link:focus {
+  transform: none;
+}
 header,
 .row,
 #filters,
@@ -242,7 +254,11 @@ select {
   grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
 }
 .stats {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+}
+.stat button {
+  margin-top: 8px;
+  font-size: 0.85rem;
 }
 .stat strong {
   font-size: 1.8rem;
@@ -279,6 +295,36 @@ select {
 }
 .event {
   margin-bottom: 12px;
+}
+.event p,
+.native-links p {
+  margin: 6px 0;
+}
+.native-links {
+  margin: 12px 0;
+}
+.native-links ul {
+  margin: 6px 0;
+  padding-left: 22px;
+}
+.native-links li {
+  padding-block: 4px;
+}
+.result-pages {
+  margin: 10px 0 16px;
+}
+.results-count {
+  margin-right: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.findings button[aria-pressed="true"] {
+  color: #0d5146;
+  background: #e1f5eb;
+  border-color: #146254;
+}
+.offline-card {
+  border-left: 4px solid #c39233;
 }
 summary {
   color: var(--accent);
@@ -383,7 +429,11 @@ iframe {
 }
 @media (max-width: 370px) {
   nav {
-    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+  nav button {
+    min-height: 40px;
+    line-height: 1.2;
   }
   .brand {
     gap: 6px;

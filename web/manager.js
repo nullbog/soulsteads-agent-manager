@@ -14,8 +14,8 @@
   };
   const tabs = [
     "Overview",
-    "Hermes fleet",
-    "OpenClaw fleet",
+    "Hermes",
+    "OpenClaw",
     "Agents",
     "Machines",
     "Services",
@@ -23,14 +23,30 @@
     "Activity",
     "Setup",
   ];
-  const runtimeFleets = {
-    "Hermes fleet": {
+  const views = [
+    "overview", "hermes", "openclaw", "agents", "machines", "services",
+    "applications", "activity", "setup",
+  ];
+  const serviceStates = ["Running", "Stopped", "Failed", "Unavailable", "Other", "No unit"];
+  const outcomes = ["pending", "unknown", "refused", "failed", "verified", "passed"];
+  const findings = {
+    "": "All results",
+    attention: "Need attention",
+    offline: "Inventory unavailable",
+    unit: "Unit findings",
+    path: "Path findings",
+    tcp: "TCP findings",
+  };
+  const filters = ["query", "group", "machine", "product", "finding", "serviceState", "outcome"];
+  const pageSize = 36;
+  const runtimeViews = {
+    "Hermes": {
       kind: "hermes",
       root: "profile",
       roots: "Profiles",
       setup: "Use hermes-plan on each machine to draft a local policy.",
     },
-    "OpenClaw fleet": {
+    "OpenClaw": {
       kind: "openclaw",
       root: "state root",
       roots: "State roots",
@@ -43,12 +59,21 @@
     key = "",
     fleet = [],
     apps = [],
-    history = [],
+    receipts = [],
+    available = {},
     tab = "Overview",
     inspectedAgent = null,
+    inspectedMachine = null,
     busy = false,
     readAt = 0,
     intent = null;
+  let pageNumber = 1;
+  const routeMemory = new Map();
+  const absentBindings = new Set();
+  const sources = { fleet: "agent inventory", apps: "application bindings", history: "activity receipts" };
+  const loading = new Set();
+  let routeIndex = 0;
+  let nextRoute = 0;
   const cap = (x) => x.charAt(0).toUpperCase() + x.slice(1);
   function el(tag, text, cls) {
     const e = document.createElement(tag);
@@ -71,11 +96,73 @@
   function select(id, label, items) {
     const e = $(id),
       prev = e.value;
+    const options = [["", label], ...items];
+    if (e.options.length === options.length && options.every(([value, text], i) =>
+      e.options[i].value === value && e.options[i].text === text,
+    )) return;
     e.replaceChildren(
-      new Option(label, ""),
-      ...items.map(([v, t]) => new Option(t, v)),
+      ...options.map(([v, t]) => new Option(t, v)),
     );
     if ([...e.options].some((o) => o.value === prev)) e.value = prev;
+  }
+  function saveRoute() {
+    routeMemory.set(routeIndex, {
+      inspectedAgent,
+      inspectedMachine,
+      pageNumber,
+      values: filters.map((id) => $(id).value),
+    });
+  }
+  function updateRoute(push = false) {
+    const url = new URL("/", location.origin);
+    if (tab !== "Overview") url.searchParams.set("view", views[tabs.indexOf(tab)]);
+    for (const [id, values, visible] of [
+      ["product", names, !runtimeViews[tab] && !["Machines", "Activity", "Setup"].includes(tab)],
+      ["finding", findings, tab === "Overview"],
+    ]) {
+      const value = $(id).value;
+      if (visible && value && Object.hasOwn(values, value)) url.searchParams.set(id, value);
+    }
+    if (tab === "Services" && serviceStates.includes($("serviceState").value))
+      url.searchParams.set("service", $("serviceState").value);
+    if (tab === "Activity" && outcomes.includes($("outcome").value))
+      url.searchParams.set("outcome", $("outcome").value);
+    if (push) routeIndex = ++nextRoute;
+    history[push ? "pushState" : "replaceState"]({ manager: routeIndex }, "", url);
+    saveRoute();
+  }
+  function restoreRoute(state) {
+    routeIndex = Number.isInteger(state?.manager) ? state.manager : ++nextRoute;
+    nextRoute = Math.max(nextRoute, routeIndex);
+    const params = new URLSearchParams(location.search);
+    tab = tabs[views.indexOf(params.get("view"))] || "Overview";
+    const remembered = routeMemory.get(routeIndex);
+    filters.forEach((id, i) => { $(id).value = remembered?.values[i] || ""; });
+    inspectedAgent = remembered?.inspectedAgent || null;
+    inspectedMachine = remembered?.inspectedMachine || null;
+    pageNumber = remembered?.pageNumber || 1;
+    for (const [id, param] of [
+      ["product", "product"], ["finding", "finding"],
+      ["serviceState", "service"], ["outcome", "outcome"],
+    ]) {
+      if (remembered) continue;
+      const value = params.get(param) || "";
+      if ([...$(id).options].some((o) => o.value === value)) $(id).value = value;
+    }
+    updateRoute();
+  }
+  function navigate(name, apply = () => {}) {
+    saveRoute();
+    tab = name;
+    inspectedAgent = null;
+    inspectedMachine = null;
+    pageNumber = 1;
+    apply();
+    updateRoute(true);
+    render();
+  }
+  function focusContent(id = "title") {
+    $(id)?.focus();
   }
   function logout(message = "") {
     session++;
@@ -83,22 +170,29 @@
     busy = false;
     intent = null;
     inspectedAgent = null;
+    inspectedMachine = null;
     readAt = 0;
     fleet = [];
     apps = [];
-    history = [];
+    receipts = [];
+    available = {};
+    routeMemory.clear();
+    absentBindings.clear();
+    loading.clear();
     $("confirm").close();
     $("workspace").close();
     $("frame").replaceChildren();
     $("external").removeAttribute("href");
-    for (const id of ["query", "key"]) $(id).value = "";
+    for (const id of [...filters, "key"]) $(id).value = "";
     for (const id of [
       "content",
       "machine",
+      "group",
       "notice",
       "scope",
       "appName",
       "impact",
+      "impactApps",
       "question",
       "time",
     ])
@@ -107,6 +201,7 @@
     $("login").hidden = false;
     $("problem").textContent = message;
     $("key").focus();
+    $("refresh").disabled = false;
     $("signin").querySelector("button").disabled = false;
   }
   async function api(path, body) {
@@ -133,52 +228,88 @@
   async function refresh(message = "") {
     if (busy || !key) return;
     const current = session;
-    lock(true);
-    $("time").textContent = "Updating…";
     const started = Date.now();
-    try {
-      const data = await Promise.all([
-        api("fleet"),
-        api("apps"),
-        api("history"),
-      ]);
-      if (session !== current) return;
-      [fleet, apps, history] = data;
-      readAt = started;
-      select(
-        "machine",
-        "All machines",
-        fleet.map((m) => [m.id, m.id]),
-      );
-      $("login").hidden = true;
-      $("shell").hidden = false;
-      $("problem").textContent = "";
-      $("time").textContent =
-        "Checked " + new Date(started).toLocaleTimeString();
-      $("notice").textContent = message;
-    } catch (error) {
-      if (session !== current) return;
-      if (error.message === "401" || $("shell").hidden) {
-        logout(
-          error.message === "401"
-            ? "Access key not accepted."
-            : "Manager unavailable.",
-        );
-        return;
+    const endpoints = Object.keys(sources);
+    for (const name of endpoints) loading.add(name);
+    lock(true);
+    $("time").textContent = "Updating inventory…";
+    if (!$("shell").hidden) render(tab === "Activity");
+    const refreshSource = async (name) => {
+      try {
+        const data = await api(name);
+        if (session !== current) return;
+        absorbSource(name, data, started);
+        $("login").hidden = true;
+        $("shell").hidden = false;
+        $("problem").textContent = "";
+      } catch (error) {
+        if (session !== current) return;
+        if (error.message === "401") {
+          logout("Access key not accepted.");
+          return;
+        }
+        absorbSource(name, null, started);
+      } finally {
+        if (session === current) {
+          loading.delete(name);
+          publishRefresh(message);
+        }
       }
-      readAt = 0;
-      fleet = [];
-      apps = [];
-      history = [];
-      $("time").textContent = "Unavailable";
-      $("notice").textContent =
-        message + " Fleet refresh failed. Check Manager and refresh.";
-    } finally {
-      if (current === session) {
-        lock(false);
-        render();
-      }
+    };
+    await Promise.all(endpoints.map(refreshSource));
+    if (session !== current) return;
+    if ($("shell").hidden) {
+      logout("Manager unavailable.");
+      return;
     }
+    lock(false);
+  }
+  function absorbSource(name, data, started) {
+    available[name] = !!data;
+    if (name === "fleet") {
+      fleet = data || [];
+      readAt = data ? started : 0;
+    } else if (name === "apps") {
+      apps = data || [];
+    } else {
+      receipts = data || [];
+    }
+    if (name !== "history") updateBindingObservations();
+  }
+  function publishRefresh(message) {
+    if ($("shell").hidden) return;
+    const active = document.activeElement;
+    const receipt = active?.closest("#content details[data-ticket][open]");
+    const readingOffset = receipt ? active.getBoundingClientRect().top : null;
+    const machineIds = new Set([
+      ...fleet.map((m) => m.id), ...apps.map((a) => a.node), ...receipts.map((r) => r.node),
+    ]);
+    select("machine", "All machines", sorted(machineIds).map((id) => [id, id]));
+    const groups = new Set(fleet.map((m) => m.group).filter(Boolean));
+    select("group", "All groups", sorted(groups).map((id) => [id, id]));
+    $("time").textContent = loading.has("fleet") ? "Updating inventory…" : formatReadTime();
+    const missing = Object.entries(sources)
+      .filter(([name]) => !loading.has(name) && !available[name])
+      .map(([, label]) => label);
+    $("notice").textContent = [
+      message, missing.length ? `Unavailable: ${missing.join(", ")}. Refresh to check again.` : "",
+    ].filter(Boolean).join(" ");
+    render(tab === "Activity");
+    if (receipt) {
+      const current = document.activeElement;
+      if (current.closest("details[data-ticket]")?.dataset.ticket === receipt.dataset.ticket)
+        window.scrollBy(0, current.getBoundingClientRect().top - readingOffset);
+    }
+  }
+  function sorted(values) {
+    return [...values].sort((a, b) => a.localeCompare(b));
+  }
+  function formatReadTime() {
+    if (!readAt) return "Inventory unavailable";
+    const time = new Date(readAt).toLocaleTimeString();
+    return Date.now() - readAt > 60000
+      ? `Inventory checked ${time} · Refresh before acting`
+      : `Inventory checked ${time}`;
   }
   function openApp(app) {
     $("appName").textContent =
@@ -202,11 +333,70 @@
     a.rel = "noopener noreferrer";
     return a;
   }
+  function bindingKey(app) {
+    return `${app.node}/${app.resource}`;
+  }
+  function updateBindingObservations() {
+    if (!available.apps) return;
+    const current = new Set(apps.map(bindingKey));
+    for (const key of absentBindings)
+      if (!current.has(key)) absentBindings.delete(key);
+    for (const app of apps) {
+      const machine = fleet.find((m) => m.id === app.node);
+      if (!machine?.online) continue;
+      const key = bindingKey(app);
+      if (machine.resources.some((r) => r.id === app.resource)) absentBindings.delete(key);
+      else absentBindings.add(key);
+    }
+  }
+  function bindingState(app) {
+    const machine = fleet.find((m) => m.id === app.node);
+    const absent = absentBindings.has(bindingKey(app));
+    if (absent) return machine?.online ? "Resource absent" : "Resource absent at last report";
+    return machine?.online ? "Resource reported" : "Inventory unavailable";
+  }
+  function nativeLinks(node, id, r, heading) {
+    const direct = apps.filter((a) => a.node === node && a.resource === id && !absentBindings.has(bindingKey(a)));
+    const ids = r ? new Set(agentIds(r)) : new Set();
+    const related = new Set();
+    if (ids.size) {
+      for (const m of fleet) {
+        for (const candidate of m.resources) {
+          if (candidate !== r && agentIds(candidate).some((id) => ids.has(id)))
+            related.add(`${m.id}/${candidate.id}`);
+        }
+      }
+    }
+    const links = [
+      ...direct,
+      ...apps.filter((a) => !direct.includes(a) && related.has(`${a.node}/${a.resource}`)),
+    ];
+    const area = box("native-links", el("strong", heading));
+    if (!available.apps)
+      area.append(text("Application bindings unavailable."));
+    else if (!links.length)
+      area.append(text("No matching application bindings are registered."));
+    else {
+      const list = el("ul");
+      for (const app of links.slice(0, 8)) {
+        const a = el("a", `${app.name} · ${app.node} / ${app.resource} ↗`);
+        a.href = app.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        list.append(el("li"));
+        list.lastChild.append(a);
+      }
+      area.append(list);
+      if (links.length > 8) area.append(text("See Applications for additional bindings."));
+      area.append(text("Use the application's sign-in to verify the original job or review."));
+    }
+    return area;
+  }
   function confirm(m, r, action) {
     if (busy || intent) return;
     if (Date.now() - readAt > 60000) {
       $("notice").textContent =
-        "Refresh the fleet before acting on this observation.";
+        "Refresh the inventory before acting on this observation.";
       return;
     }
     intent = {
@@ -220,7 +410,13 @@
     $("impact").textContent =
       action === "check"
         ? "Run the registered native check. Only its exit result is reported."
-        : `${r.unit} · ${r.service.state}. This affects the entire service, including child processes. Linked agents: ${r.agents.join(", ") || "not listed"}. Verify that no work will be interrupted.`;
+        : `${r.unit} · ${r.service.state}. This affects the entire service, including child processes. Registered agent IDs: ${r.agents.join(", ") || "none listed"}. Check the owning applications for work in progress before continuing.`;
+    $("impactApps").replaceChildren();
+    if (action !== "check")
+      $("impactApps").append(
+        text("Inventory cannot establish active jobs or every affected user."),
+        nativeLinks(m.id, r.id, r, "Current application bindings"),
+      );
     $("go").textContent = "Confirm " + action;
     $("confirm").showModal();
     $("cancel").focus();
@@ -263,8 +459,12 @@
     lock(false);
     await refresh(message);
   };
-  $("cancel").onclick = () => $("confirm").close();
-  $("confirm").onclose = () => (intent = null);
+  function cancelConfirmation() {
+    intent = null;
+    $("confirm").close();
+  }
+  $("cancel").onclick = cancelConfirmation;
+  $("confirm").oncancel = cancelConfirmation;
   $("close").onclick = () => $("workspace").close();
   $("workspace").onclose = () => $("frame").replaceChildren();
   function agentIds(r) {
@@ -325,6 +525,54 @@
       );
     return chips;
   }
+  function resourceFindings(r) {
+    const result = [];
+    if (r.unit && serviceState(r) !== "Running") result.push("unit");
+    if (["missing", "unavailable"].includes(r.presence)) result.push("path");
+    if (r.listening === false) result.push("tcp");
+    return result;
+  }
+  function paginate(items, draw, empty) {
+    const out = $("content");
+    if (!items.length) {
+      out.append(text(empty));
+      return;
+    }
+    const pages = Math.ceil(items.length / pageSize);
+    pageNumber = Math.min(pageNumber, pages);
+    const start = (pageNumber - 1) * pageSize;
+    const end = Math.min(start + pageSize, items.length);
+    const status = el("span", `${start + 1}–${end} of ${items.length}`, "results-count");
+    status.setAttribute("role", "status");
+    const controls = box("row result-pages", status);
+    if (pages > 1) {
+      for (const [label, offset, direction] of [["Previous page", -1, "previous"], ["Next page", 1, "next"]]) {
+        const b = btn(label, () => {
+          pageNumber += offset;
+          saveRoute();
+          render();
+          const next = out.querySelector(`[data-page="${direction}"]:not(:disabled)`);
+          (next || out.querySelector(".result-pages button:not(:disabled)"))?.focus();
+        });
+        b.dataset.page = direction;
+        b.disabled = pageNumber + offset < 1 || pageNumber + offset > pages;
+        controls.append(b);
+      }
+    }
+    out.append(controls);
+    draw(items.slice(start, end));
+  }
+  function applyFinding(value, coverage = false) {
+    if (coverage) {
+      $("product").value = "";
+      $("query").value = "";
+    }
+    $("finding").value = !coverage && $("finding").value === value ? "" : value;
+    pageNumber = 1;
+    updateRoute();
+    render();
+    $("finding").focus();
+  }
   function resource({ m, r, agentId }) {
     const row = box(
       "card",
@@ -363,24 +611,55 @@
     }
     if (!controls.childElementCount)
       controls.append(el("small", "Observation only"));
+    if (tab === "Overview")
+      controls.append(inspectMachineButton(m.id, r.id));
     row.append(controls);
     return row;
   }
   function inspectAgent(id) {
-    inspectedAgent = id;
-    for (const filter of ["machine", "product", "query", "serviceState"])
-      $(filter).value = "";
-    render();
-    $("agent-detail-title").focus();
+    navigate("Agents", () => { inspectedAgent = id; });
+    focusContent("agent-detail-title");
   }
   function backToAgents() {
-    const id = inspectedAgent;
-    inspectedAgent = null;
-    render();
-    const opener = [...$("content").querySelectorAll("[data-agent-id]")].find(
-      (b) => b.dataset.agentId === id,
-    );
-    (opener || $("shell").querySelector('nav [aria-current="page"]')).focus();
+    history.back();
+  }
+  function inspectMachine(id, target = "") {
+    navigate("Machines", () => { inspectedMachine = { id, target }; });
+    focusContent("machine-detail-title");
+  }
+  function inspectMachineButton(id, target = "") {
+    const b = btn(target ? "Inspect resource" : "Inspect machine", () => inspectMachine(id, target));
+    b.setAttribute("aria-label", target ? `Inspect resource ${id} / ${target}` : `Inspect machine ${id}`);
+    return b;
+  }
+  function renderMachine(out, grid, { id, target }) {
+    const m = fleet.find((entry) => entry.id === id);
+    const title = el("h2", `Machine: ${id}`);
+    title.id = "machine-detail-title";
+    title.tabIndex = -1;
+    out.append(btn("Back to results", () => history.back()), title);
+    if (m?.online) {
+      out.append(text([`Reporting • ${m.transport.toUpperCase()}`, m.group, `${m.resources.length} observed resources`].filter(Boolean).join(" · ")));
+      const matches = target ? m.resources.filter((r) => r.id === target) : m.resources;
+      paginate(matches.map((r) => ({ m, r })), (rows) => grid(rows.map(resource)),
+        target ? "This resource is absent from the current inventory." : "No resources reported.");
+      if (target)
+        out.append(btn("View all machine resources", () => {
+          inspectedMachine.target = "";
+          pageNumber = 1;
+          saveRoute();
+          render();
+          focusContent("machine-detail-title");
+        }));
+    } else {
+      out.append(box("warning", text("Inventory unavailable. Resource and service states unknown.")));
+    }
+    const bindings = apps.filter((app) => app.node === id && (!target || app.resource === target)
+      && !absentBindings.has(bindingKey(app)));
+    if (!available.apps)
+      out.append(text("Application bindings unavailable."));
+    else if (bindings.length)
+      out.append(el("h2", "Registered applications"), box("row", ...bindings.map(launch)));
   }
   function renderAgent(out, grid, id) {
     const title = el("h2", `Agent: ${id}`);
@@ -397,46 +676,142 @@
       out.append(text("No current observations."));
       return;
     }
-    let found = false;
-    for (const m of fleet) {
-      if (!m.online) {
-        out.append(
-          box(
-            "warning",
-            el(
-              "strong",
-              `${m.id} · Inventory unavailable. Matching resources unknown.`,
-            ),
-          ),
-        );
-        continue;
+    const offline = fleet.filter((m) => !m.online);
+    if (offline.length)
+      out.append(box("warning", el("strong", "Inventory unavailable"), text(
+        `${offline.map((m) => m.id).join(", ")}. Matching resources unknown.`,
+      )));
+    const rows = fleet.flatMap((m) => m.resources.filter((r) => agentIds(r).includes(id)).map((r) => ({ m, r, agentId: id })));
+    paginate(rows, (page) => {
+      const byMachine = new Map();
+      for (const row of page) {
+        const key = row.m.id;
+        if (!byMachine.has(key)) byMachine.set(key, []);
+        byMachine.get(key).push(row);
       }
-      const matches = m.resources.filter((r) => agentIds(r).includes(id));
-      if (!matches.length) continue;
-      found = true;
-      out.append(el("h2", m.id));
-      grid(matches.map((r) => resource({ m, r, agentId: id })));
-    }
-    if (!found) out.append(text("No matching resources reported for this ID."));
+      for (const [machine, matches] of byMachine) {
+        out.append(el("h2", machine));
+        grid(matches.map(resource));
+      }
+    }, "No matching resources reported for this ID.");
   }
-  function render() {
+  function activityRecovery(details, receipt) {
+    const m = loading.has("fleet") ? null : fleet.find((m) => m.id === receipt.node);
+    const r = m?.resources.find((r) => r.id === receipt.id);
+    const next = loading.has("apps")
+      ? box("native-links", text("Checking application bindings…"))
+      : nativeLinks(receipt.node, receipt.id, r, "Current application bindings");
+    const previous = details.querySelector(".native-links");
+    if (previous?.isEqualNode(next)) return;
+    const active = document.activeElement;
+    if (previous) previous.replaceWith(next);
+    else details.append(next);
+    if (previous?.contains(active)) {
+      const equivalent = [...next.querySelectorAll("a")].find(
+        (link) => link.href === active.href && link.textContent === active.textContent,
+      );
+      (equivalent || details.querySelector("[data-inspect-target]")).focus({ preventScroll: true });
+    }
+  }
+  function receiptCard(receipt) {
+    const { action, node, id, outcome, revision, ticket, time } = receipt;
+    const inspect = btn("Inspect current target", () => inspectMachine(node, id));
+    inspect.dataset.inspectTarget = "";
+    const details = el("details");
+    details.dataset.ticket = ticket;
+    details.append(
+      el("summary", "Receipt"),
+      el("code", ticket),
+      text("Observed revision"),
+      el("code", revision),
+      text("Recovery links use current registrations."),
+      inspect,
+    );
+    details.addEventListener("toggle", () => {
+      if (details.open) activityRecovery(details, receipt);
+    });
+    return box("card event",
+      box("row",
+        el("strong", `${cap(action)} · ${node} / ${id}`),
+        badge(cap(outcome), ["verified", "passed"].includes(outcome) ? "good" : "warn"),
+      ),
+      el("small", new Date(time * 1000).toLocaleString()),
+      outcome === "unknown"
+        ? text("Inspect the current target and owning application before retrying.")
+        : outcome === "verified" ? text("Unit state verified. Check the owning application for readiness.") : "",
+      details,
+    );
+  }
+  let activityRows = "";
+  function renderActivity(matching, preserveReading) {
+    const out = $("content");
+    const signature = JSON.stringify(matching);
+    const opened = new Map();
+    if (preserveReading) {
+      for (const details of out.querySelectorAll("details[data-ticket][open]"))
+        opened.set(details.dataset.ticket, details);
+      if (out.dataset.view === "activity" && activityRows === signature) {
+        for (const receipt of matching) {
+          const details = opened.get(receipt.ticket);
+          if (details) activityRecovery(details, receipt);
+        }
+        return;
+      }
+    }
+    const active = document.activeElement;
+    const focused = active?.closest("details[data-ticket]");
+    const activeLink = focused && active.matches("a") ? active : null;
+    let restoreFocus;
+    out.replaceChildren(text("Filters apply to the latest 200 receipts. Times use your local zone."));
+    out.dataset.view = "activity";
+    activityRows = signature;
+    paginate(matching, (page) => {
+      for (const receipt of page) {
+        const card = receiptCard(receipt);
+        const details = card.querySelector("details");
+        if (opened.has(receipt.ticket)) {
+          details.open = true;
+          activityRecovery(details, receipt);
+        }
+        if (preserveReading && focused?.dataset.ticket === receipt.ticket) {
+          restoreFocus = active.matches("summary")
+            ? details.querySelector("summary")
+            : [...details.querySelectorAll("a")].find(
+              (link) => link.href === activeLink?.href && link.textContent === activeLink.textContent,
+            ) || details.querySelector("[data-inspect-target]");
+        }
+        out.append(card);
+      }
+    }, "No matching operations.");
+    if (restoreFocus) restoreFocus.focus({ preventScroll: true });
+    else if (preserveReading && focused) out.focus({ preventScroll: true });
+  }
+  function render(preserveReading = false) {
     if ($("shell").hidden) return;
-    const inspection = tab === "Agents" && inspectedAgent;
-    const host = $("machine").value,
+    const agentInspection = tab === "Agents" && inspectedAgent,
+      machineInspection = tab === "Machines" && inspectedMachine,
+      group = $("group").value,
+      host = $("machine").value,
       kind = $("product").value,
       q = $("query").value.toLowerCase().trim();
     const out = $("content");
-    out.replaceChildren();
+    if (tab !== "Activity" || !available.history) {
+      delete out.dataset.view;
+      out.replaceChildren();
+    }
     $("title").textContent = tab;
-    $("scope").textContent = inspection
-      ? "All machines"
-      : host || "All machines";
+    $("scope").textContent = agentInspection ? "All machines"
+      : machineInspection ? inspectedMachine.id
+        : [group, host].filter(Boolean).join(" / ") || "All machines";
     for (const b of document.querySelectorAll("nav button"))
       b.setAttribute("aria-current", b.textContent === tab ? "page" : "false");
     $("product").hidden =
-      !!runtimeFleets[tab] || ["Machines", "Activity"].includes(tab);
+      !!runtimeViews[tab] || ["Machines", "Activity"].includes(tab);
     $("serviceState").hidden = tab !== "Services";
-    $("filters").hidden = tab === "Setup" || !!inspection;
+    $("finding").hidden = tab !== "Overview";
+    $("outcome").hidden = tab !== "Activity";
+    $("group").disabled = !available.fleet;
+    $("filters").hidden = tab === "Setup" || !!agentInspection || !!machineInspection;
     $("tools").hidden = tab === "Setup";
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
@@ -446,16 +821,27 @@
     function grid(cards, empty) {
       out.append(cards.length ? box("grid", ...cards) : text(empty));
     }
-    if (inspection) {
-      renderAgent(out, grid, inspection);
+    if (agentInspection) {
+      renderAgent(out, grid, agentInspection);
       return;
     }
-    if (!readAt) {
-      out.append(text("No current observations."));
+    if (machineInspection) {
+      renderMachine(out, grid, machineInspection);
+      return;
+    }
+    const source = { Applications: "apps", Activity: "history" }[tab] || "fleet";
+    if (!available[source]) {
+      out.append(text(loading.has(source) ? `Checking ${sources[source]}…` : {
+        apps: "Application bindings unavailable.",
+        history: "Activity receipts unavailable.",
+        fleet: "No current observations.",
+      }[source]));
       return;
     }
     const match = (...x) => x.join(" ").toLowerCase().includes(q);
-    const machines = fleet.filter((m) => !host || host === m.id);
+    const groupMachines = new Set(fleet.filter((m) => m.group === group).map((m) => m.id));
+    const inScope = (id) => (!host || host === id) && (!group || groupMachines.has(id));
+    const machines = fleet.filter((m) => inScope(m.id));
     const all = machines.flatMap((m) => m.resources.map((r) => ({ m, r })));
     const rows = all.filter(
       ({ m, r }) =>
@@ -463,44 +849,62 @@
         match(m.id, m.group, r.id, names[r.kind], r.kind, r.unit, ...r.agents),
     );
     if (tab === "Overview") {
-      const groups = new Set(all.flatMap(({ r }) => agentIds(r)));
-      const stats = [
-        [
-          "Machines reporting",
-          `${machines.filter((m) => m.online).length} / ${machines.length}`,
-        ],
-        ["Agent IDs", groups.size],
-        ["Resources", all.length],
-        [
-          "Need attention",
-          all.filter(({ r }) =>
-            observations(r).some((e) => e.classList.contains("warn")),
-          ).length + machines.filter((m) => !m.online).length,
-        ],
-      ];
+      const selectedFinding = $("finding").value;
+      const offline = machines.filter((m) => !m.online);
+      const matchingOffline = offline.filter((m) => match(m.id, m.group, m.transport));
+      const inventory = rows.map((row) => ({ ...row, findings: resourceFindings(row.r) }));
+      const issues = inventory.filter((row) => row.findings.length);
+      const stats = box("stats");
+      for (const [label, count, finding] of [
+        ["Machines reporting", `${machines.length - offline.length} / ${machines.length}`],
+        ["Inventory unavailable", offline.length, "offline"],
+        ["Observed resources", inventory.length],
+        ["Resources with findings", issues.length],
+      ]) {
+        const stat = box("stat", el("strong", count), el("small", label));
+        if (finding)
+          stat.append(btn("View unavailable machines", () => applyFinding(finding, true)));
+        stats.append(stat);
+      }
+      out.append(stats);
+      out.append(text(
+        "Machine coverage follows the group and machine filters. Resource counts also follow search and product. An unavailable machine has unknown resources.",
+      ));
       out.append(
         box(
-          "stats",
-          ...stats.map(([s, n]) =>
-            box("stat", el("strong", n), el("small", s)),
-          ),
+          "row findings",
+          ...[["attention", "Need attention", issues.length + matchingOffline.length],
+            ["unit", "Unit findings", inventory.filter((row) => row.findings.includes("unit")).length],
+            ["path", "Path findings", inventory.filter((row) => row.findings.includes("path")).length],
+            ["tcp", "TCP findings", inventory.filter((row) => row.findings.includes("tcp")).length],
+          ].map(([value, label, count]) => {
+            const b = btn(`${label} · ${count}`, () => applyFinding(value));
+            b.setAttribute("aria-pressed", String(selectedFinding === value));
+            return b;
+          }),
         ),
       );
-      for (const m of machines.filter((m) => !m.online))
-        out.append(
-          box(
-            "warning",
-            el("strong", m.id),
-            text(
-              "Inventory unavailable. Check connectivity, policy and the node helper.",
-            ),
-          ),
+      const visibleMachines = ["", "attention", "offline"].includes(selectedFinding)
+        ? matchingOffline.map((m) => ({ m })) : [];
+      let visibleRows = [];
+      if (!selectedFinding)
+        visibleRows = [...issues, ...inventory.filter((row) => !row.findings.length)];
+      else if (selectedFinding === "attention")
+        visibleRows = issues;
+      else if (selectedFinding !== "offline")
+        visibleRows = issues.filter((row) => row.findings.includes(selectedFinding));
+      out.append(el("h2", selectedFinding ? findings[selectedFinding] : "Inventory results"));
+      paginate([...visibleMachines, ...visibleRows], (page) => grid(page.map((row) => {
+        if (row.r) return resource(row);
+        return box("card offline-card", el("h3", row.m.id),
+          badge("Inventory unavailable", "warn"),
+          el("small", [row.m.group, row.m.transport.toUpperCase()].filter(Boolean).join(" · ")),
+          inspectMachineButton(row.m.id),
         );
-      out.append(el("h2", "Fleet inventory"));
-      grid(rows.map(resource), "No matching resources reported.");
-    } else if (runtimeFleets[tab]) {
+      })), selectedFinding ? "No matching findings." : "No matching resources reported.");
+    } else if (runtimeViews[tab]) {
       const { kind: runtime, root, roots, setup, note, showEmptyMachines } =
-        runtimeFleets[tab];
+        runtimeViews[tab];
       const product = names[runtime];
       out.append(
         text(
@@ -508,89 +912,78 @@
         ),
       );
       if (note) out.append(text(note));
-      let displayed = 0;
+      const entries = [];
       for (const m of machines) {
         if (!m.online) {
-          out.append(
-            box(
-              "warning",
-              el(
-                "strong",
-                `${m.id} · Inventory unavailable. ${cap(root)} and service states unknown.`,
-              ),
-            ),
-          );
+          if (match(m.id, m.group, m.transport))
+            entries.push({ m, label: "offline" });
           continue;
         }
-        const entries = m.resources.filter((r) => r.kind === runtime);
-        const units = entries.filter((r) => r.unit);
-        const selected = entries.filter((r) =>
+        const runtimeResources = m.resources.filter((r) => r.kind === runtime);
+        const selected = runtimeResources.filter((r) =>
           match(m.id, m.group, r.id, r.unit, ...r.agents),
         );
         if (!selected.length) {
-          if (showEmptyMachines && !q) {
-            out.append(
-              el("h2", m.id),
-              text(`No ${product} entries reported on this machine.`),
-            );
-            displayed++;
-          }
+          if (showEmptyMachines && !q) entries.push({ m, label: "empty" });
           continue;
         }
-        displayed++;
-        out.append(el("h2", m.id));
-        const stateRoots = selected.filter(
-          (r) => r.presence !== "unconfigured",
-        );
+        const units = runtimeResources.filter((r) => r.unit);
+        const stateRoots = selected.filter((r) => r.presence !== "unconfigured");
         const linked = new Set(selected.filter((r) => r.unit));
-        if (stateRoots.length) {
-          out.append(el("h3", roots));
-          grid(
-            stateRoots.map((r) => {
-              const ids = agentIds(r);
-              const matches = units.filter(
-                (u) => u === r || u.agents.some((id) => ids.includes(id)),
-              );
-              const card = resource({ m, r });
-              if (!matches.length)
-                card.append(badge(`No linked ${product} service`, "warn"));
-              if (matches.length > 1)
-                card.append(
-                  badge("Multiple service links · review ownership", "warn"),
-                );
-              for (const u of matches) {
-                linked.add(u);
-                if (u !== r)
-                  card.append(
-                    text(
-                      `Linked ${product} service: ${u.id} · ${serviceState(u)}`,
-                    ),
-                  );
-              }
-              return card;
-            }),
+        for (const r of stateRoots) {
+          const ids = agentIds(r);
+          const links = units.filter(
+            (u) => u === r || u.agents.some((id) => ids.includes(id)),
           );
+          for (const link of links) linked.add(link);
+          entries.push({ m, r, links, label: roots });
         }
-        const separate = [...linked].filter((r) => !stateRoots.includes(r));
-        if (separate.length) {
-          out.append(el("h3", "User services"));
-          grid(separate.map((r) => resource({ m, r })));
-        }
-        const probes = selected.filter(
-          (r) => !r.unit && r.presence === "unconfigured",
-        );
-        if (probes.length) {
-          out.append(el("h3", "Connection probes"));
-          grid(probes.map((r) => resource({ m, r })));
-        }
+        for (const r of linked)
+          if (!stateRoots.includes(r)) entries.push({ m, r, label: "User services" });
+        for (const r of selected)
+          if (!r.unit && r.presence === "unconfigured")
+            entries.push({ m, r, label: "Connection probes" });
       }
-      if (!displayed)
-        out.append(text(`No matching ${product} entries reported. ${setup}`));
+      paginate(entries, (page) => {
+        let currentMachine;
+        let currentLabel;
+        let section;
+        for (const entry of page) {
+          const { m, r, links, label } = entry;
+          if (label === "offline") {
+            out.append(box("warning", el("strong",
+              `${m.id} · Inventory unavailable. ${cap(root)} and service states unknown.`,
+            )));
+            continue;
+          }
+          if (m.id !== currentMachine) {
+            currentMachine = m.id;
+            currentLabel = null;
+            out.append(el("h2", m.id));
+          }
+          if (label === "empty") {
+            out.append(text(`No ${product} entries reported on this machine.`));
+            continue;
+          }
+          if (label !== currentLabel) {
+            currentLabel = label;
+            section = box("grid");
+            out.append(el("h3", label), section);
+          }
+          const card = resource(entry);
+          if (links) {
+            if (!links.length) card.append(badge(`No linked ${product} service`, "warn"));
+            if (links.length > 1) card.append(badge("Multiple service links · review ownership", "warn"));
+            for (const u of links)
+              if (u !== r) card.append(text(`Linked ${product} service: ${u.id} · ${serviceState(u)}`));
+          }
+          section.append(card);
+        }
+      }, `No matching ${product} entries reported. ${setup}`);
     } else if (tab === "Machines") {
-      grid(
-        machines
-          .filter((m) => match(m.id, m.group, m.transport))
-          .map((m) =>
+      const matches = machines.filter((m) => match(m.id, m.group, m.transport));
+      paginate(matches, (page) => grid(
+        page.map((m) =>
             box(
               "card",
               box(
@@ -610,17 +1003,10 @@
                   .filter(Boolean)
                   .join(" · "),
               ),
-              btn("Inspect machine", () => {
-                $("machine").value = m.id;
-                $("query").value = "";
-                $("product").value = "";
-                tab = "Overview";
-                render();
-              }),
+              inspectMachineButton(m.id),
             ),
-          ),
-        "No matching machines.",
-      );
+          )),
+        "No matching machines.");
     } else if (tab === "Agents") {
       const index = new Map();
       for (const row of rows) {
@@ -629,19 +1015,24 @@
           index.get(id).push(row);
         }
       }
-      for (const [id, items] of index) {
+      const offline = machines.filter((m) => !m.online).length;
+      if (offline)
+        out.append(
+          text(`${offline} machines in scope are unavailable. Their agent IDs are unknown.`),
+        );
+      paginate(sorted(index.keys()), (page) => grid(page.map((id) => {
+        const items = index.get(id);
+        const hostCount = new Set(items.map(({ m }) => m.id)).size;
         const inspect = btn("Inspect agent", () => inspectAgent(id));
         inspect.setAttribute("aria-label", `Inspect agent ${id}`);
         inspect.dataset.agentId = id;
-        out.append(box("row", el("h2", id), inspect));
-        grid(items.map(resource));
-      }
-      if (!index.size)
-        out.append(
-          text(
-            "No matching agents. Assign agent IDs in the node policy to group shared services.",
-          ),
+        return box("card",
+          el("h3", id),
+          el("small", `${items.length} matching resources across ${hostCount} reporting ${hostCount === 1 ? "machine" : "machines"}`),
+          box("row", ...sorted(new Set(items.map(({ r }) => names[r.kind]))).map((name) => badge(name))),
+          inspect,
         );
+      })), "No matching agents reported.");
     } else if (tab === "Services") {
       const services = rows.filter(
         ({ r }) => r.unit || !["home", "hermes", "openclaw"].includes(r.kind),
@@ -674,75 +1065,41 @@
             ),
           ),
         );
-      grid(
-        services
-          .filter(({ r }) => !filter || serviceState(r) === filter)
-          .map(resource),
-        "No matching services reported.",
-      );
+      paginate(services.filter(({ r }) => !filter || serviceState(r) === filter),
+        (page) => grid(page.map(resource)), "No matching services reported.");
     } else if (tab === "Applications") {
       out.append(
         text(
           "Native applications keep their own sign-in and sessions. Use a new tab if embedding is blocked.",
         ),
       );
-      grid(
-        apps
-          .filter(
-            (a) =>
-              (!host || host === a.node) &&
-              (!kind ||
-                all.some(
-                  ({ r, m }) =>
-                    a.node === m.id && a.resource === r.id && kind === r.kind,
-                )) &&
-              match(a.name, a.node, a.resource, a.url),
-          )
-          .map((a) =>
-            box(
+      if (kind)
+        out.append(text("Product filtering includes bindings whose resource was reported in inventory."));
+      const matches = apps.filter((a) => inScope(a.node) &&
+        (!kind || all.some(({ r, m }) => a.node === m.id && a.resource === r.id && kind === r.kind)) &&
+        match(a.name, a.node, a.resource, a.url),
+      );
+      paginate(matches, (page) => grid(
+        page.map((a) => {
+            const state = bindingState(a);
+            return box(
               "card",
               el("h3", a.name),
               el("small", a.node + " / " + a.resource),
-              el("code", a.url),
-              box("row", launch(a)),
-            ),
-          ),
-        "No matching application bindings.",
-      );
+              badge(state, state === "Resource reported" ? "good" : "warn"),
+              absentBindings.has(bindingKey(a))
+                ? text("Check the binding against the current node policy.")
+                : box("row", launch(a)),
+            );
+          })),
+        "No matching application bindings.");
     } else {
-      out.append(
-        text("Latest 200 operations · times shown in your local zone"),
+      const outcome = $("outcome").value;
+      const matching = receipts.filter((i) =>
+        inScope(i.node) && (!outcome || outcome === i.outcome) &&
+        match(i.node, i.id, i.action, i.outcome, i.ticket),
       );
-      for (const i of history.filter(
-        (i) =>
-          (!host || host === i.node) &&
-          match(i.node, i.id, i.action, i.outcome, i.ticket),
-      )) {
-        const d = el("details");
-        d.append(
-          el("summary", "Receipt"),
-          el("code", i.ticket),
-          text("Observed revision"),
-          el("code", i.revision),
-        );
-        out.append(
-          box(
-            "card event",
-            box(
-              "row",
-              el("strong", `${cap(i.action)} · ${i.node} / ${i.id}`),
-              badge(
-                cap(i.outcome),
-                ["verified", "passed"].includes(i.outcome) ? "good" : "warn",
-              ),
-            ),
-            el("small", new Date(i.time * 1000).toLocaleString()),
-            d,
-          ),
-        );
-      }
-      if (out.children.length === 1)
-        out.append(text("No matching operations."));
+      renderActivity(matching, preserveReading);
     }
   }
   for (const name of tabs)
@@ -750,21 +1107,64 @@
       .querySelector("nav")
       .append(
         btn(name, () => {
-          tab = name;
-          inspectedAgent = null;
-          render();
+          if (tab !== name || inspectedAgent || inspectedMachine) navigate(name);
+          focusContent();
         }),
       );
   select("product", "All products", Object.entries(names));
-  select(
-    "serviceState",
-    "All service states",
-    ["Running", "Stopped", "Failed", "Unavailable", "Other", "No unit"].map(
-      (s) => [s, s],
-    ),
-  );
-  for (const id of ["machine", "product", "query", "serviceState"])
-    $(id).oninput = render;
+  select("finding", findings[""], Object.entries(findings).filter(([id]) => id));
+  select("serviceState", "All service states", serviceStates.map((s) => [s, s]));
+  select("outcome", "All outcomes", outcomes.map((s) => [s, cap(s)]));
+  for (const id of filters) {
+    $(id).oninput = () => {
+      if (id === "group" && $("group").value && $("machine").value &&
+          !fleet.some((m) => m.id === $("machine").value && m.group === $("group").value)) {
+        $("machine").value = "";
+      }
+      if (id === "machine" && $("group").value && $("machine").value &&
+          !fleet.some((m) => m.id === $("machine").value && m.group === $("group").value)) {
+        $("group").value = "";
+      }
+      pageNumber = 1;
+      updateRoute();
+      render();
+    };
+  }
+  $("resetFilters").onclick = () => {
+    for (const id of filters) $(id).value = "";
+    pageNumber = 1;
+    updateRoute();
+    render();
+    $("query").focus();
+  };
+  $("skip").onclick = (event) => {
+    event.preventDefault();
+    focusContent("content");
+  };
+  window.addEventListener("popstate", (event) => {
+    if ($("confirm").open) cancelConfirmation();
+    if ($("workspace").open) $("workspace").close();
+    const formerAgent = inspectedAgent;
+    restoreRoute(event.state);
+    if ($("shell").hidden) return;
+    render();
+    if (formerAgent && !inspectedAgent && tab === "Agents") {
+      const opener = [...$("content").querySelectorAll("[data-agent-id]")].find(
+        (b) => b.dataset.agentId === formerAgent,
+      );
+      if (opener) {
+        opener.focus();
+        return;
+      }
+    }
+    focusContent(inspectedAgent ? "agent-detail-title" : inspectedMachine ? "machine-detail-title" : "title");
+  });
+  restoreRoute(history.state);
+  setInterval(() => {
+    if ($("shell").hidden || busy) return;
+    const updated = formatReadTime();
+    if ($("time").textContent !== updated) $("time").textContent = updated;
+  }, 5000);
   $("refresh").onclick = () => refresh();
   $("logout").onclick = () => logout();
   $("signin").onsubmit = (e) => {
@@ -774,9 +1174,7 @@
     $("key").value = "";
     if (!key) return;
     session++;
-    tab = "Overview";
-    $("product").value = "";
-    $("serviceState").value = "";
+    restoreRoute(history.state);
     $("problem").textContent = "Connecting…";
     refresh();
   };
