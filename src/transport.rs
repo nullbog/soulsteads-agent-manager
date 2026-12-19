@@ -1,3 +1,4 @@
+use crate::hermes::{Discovery, Review};
 use crate::node::{
     INVENTORY_PROBE_BUDGET, MAX_INVENTORY_RESOURCES, Reply, Request, read_regular_file, valid,
 };
@@ -78,7 +79,7 @@ impl Fleet {
     }
 }
 impl Machine {
-    pub async fn call(&self, root: &Path, req: Request) -> Result<Reply> {
+    async fn exchange(&self, root: &Path, req: Request, deadline: Duration) -> Result<Vec<u8>> {
         let mut cmd = if let Some(file) = &self.local {
             let mut cmd = Command::new(std::env::current_exe()?);
             cmd.arg("node").arg(file);
@@ -102,14 +103,13 @@ impl Machine {
             ]);
             cmd
         };
-        let inventory = matches!(req, Request::Inventory { .. });
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let result = timeout(rpc_timeout(inventory), async {
+        timeout(deadline, async {
             child
                 .stdin
                 .take()
@@ -128,31 +128,50 @@ impl Machine {
                 bytes.len() <= 524288 && child.wait().await?.success(),
                 "node failed"
             );
-            let reply: Reply = serde_json::from_slice(&bytes)?;
-            ensure!(
-                reply.node == self.id
-                    && reply.outcome.is_none() == inventory
-                    && (if inventory {
-                        (1..=MAX_INVENTORY_RESOURCES).contains(&reply.resources.len())
-                    } else {
-                        reply.resources.is_empty()
-                    }),
-                "wrong response"
-            );
-            let mut ids = HashSet::new();
-            for r in &reply.resources {
-                ensure!(
-                    valid(&r.id)
-                        && ids.insert(&r.id)
-                        && r.revision.len() == 64
-                        && r.revision.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "invalid resource"
-                );
-            }
-            Ok(reply)
+            Ok(bytes)
         })
-        .await;
-        result?
+        .await?
+    }
+
+    pub async fn call(&self, root: &Path, req: Request) -> Result<Reply> {
+        let inventory = matches!(req, Request::Inventory { .. });
+        let bytes = self.exchange(root, req, rpc_timeout(inventory)).await?;
+        let reply: Reply = serde_json::from_slice(&bytes)?;
+        ensure!(
+            reply.node == self.id
+                && reply.outcome.is_none() == inventory
+                && (if inventory {
+                    (1..=MAX_INVENTORY_RESOURCES).contains(&reply.resources.len())
+                } else {
+                    reply.resources.is_empty()
+                }),
+            "wrong response"
+        );
+        let mut ids = HashSet::new();
+        for r in &reply.resources {
+            ensure!(
+                valid(&r.id)
+                    && ids.insert(&r.id)
+                    && r.revision.len() == 64
+                    && r.revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid resource"
+            );
+        }
+        Ok(reply)
+    }
+
+    pub async fn discover_hermes(&self, root: &Path, review: Option<Review>) -> Result<Discovery> {
+        let req = Request::DiscoverHermes {
+            node: self.id.clone(),
+            review: review.clone(),
+        };
+        let bytes = self.exchange(root, req, Duration::from_secs(12)).await?;
+        let reply: Discovery = serde_json::from_slice(&bytes)?;
+        ensure!(
+            reply.validate(&self.id, review.as_ref()),
+            "wrong Hermes discovery response"
+        );
+        Ok(reply)
     }
 }
 #[derive(Deserialize, serde::Serialize)]

@@ -326,6 +326,34 @@ select {
 .offline-card {
   border-left: 4px solid #c39233;
 }
+#hermesDiscovery {
+  margin-bottom: 24px;
+  padding: 16px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+#hermesDiscovery h2 {
+  margin-top: 0;
+}
+.hermes-filters {
+  margin-top: 12px;
+}
+#hermesDiscovery select,
+#hermesDiscovery input,
+.hermes-review textarea {
+  max-width: 100%;
+}
+.hermes-review textarea {
+  display: block;
+  width: 100%;
+  font: inherit;
+}
+#hermesDiscovery p,
+.hermes-review h3,
+.profile-label {
+  overflow-wrap: anywhere;
+}
 summary {
   color: var(--accent);
 }

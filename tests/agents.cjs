@@ -1,7 +1,7 @@
 // Local, synthetic policies only. No service manager or installed agent is needed.
 // Run with absolute MANAGER_BIN, CHROMIUM and NODE_PATH (Playwright).
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { once } = require("node:events");
 const fs = require("node:fs");
@@ -244,6 +244,9 @@ async function withFleet(run, { scale = false } = {}) {
       read,
       loseWestPolicy,
       updateChat,
+      fixtureRoot: root,
+      write,
+      validatePolicy: (node) => execFileSync(bin, ["check-policy", node, path.join(root, node + ".toml")], { encoding: "utf8" }),
       signIn: async () => {
         await page.getByLabel("Access key").fill(key);
         await click("Sign in");
@@ -789,6 +792,163 @@ test(
         await page.unroute("**/api/fleet", completion);
       }
       assert.deepEqual(await read("history"), []);
+    });
+  },
+);
+
+test(
+  "Hermes manual setup and selected-machine discovery append to existing policies and read back names",
+  { timeout: 40000 },
+  async () => {
+    await withFleet(async ({ page, click, content, read, noOverflow, signIn, fixtureRoot, write, validatePolicy }) => {
+      const makeProfile = (dir, name) => {
+        fs.mkdirSync(path.join(fixtureRoot, dir), { recursive: true });
+        write(dir + "/config.yaml", "agent:\n  name: ForbiddenConfigName\n");
+        write(dir + "/profile.yaml", "display_name: " + JSON.stringify(name) + "\n");
+      };
+      makeProfile("manual", "Private off-root label");
+      makeProfile("east-hermes", "East Default");
+      makeProfile("east-hermes/profiles/atlas", "Shared Ω Name");
+      makeProfile("west-hermes/profiles/atlas", "Shared Ω Name");
+      makeProfile("unapproved", "Never Discover Me");
+      const policyPath = (id) => path.join(fixtureRoot, id + ".toml");
+      const add = (id, fragment) => {
+        const before = fs.readFileSync(policyPath(id), "utf8");
+        fs.appendFileSync(policyPath(id), "\n\n" + fragment + "\n");
+        assert(fs.readFileSync(policyPath(id), "utf8").startsWith(before));
+        assert.match(validatePolicy(id), /Policy valid/);
+      };
+      const requests = [];
+      page.on("request", (r) => requests.push([r.method(), new URL(r.url()).pathname]));
+      const machine = page.getByRole("combobox", { name: "Machine", exact: true });
+      const panel = page.getByRole("region", { name: "Hermes profile discovery" });
+      const options = () => panel.getByRole("combobox", { name: "Discovered profile" });
+      const refresh = async () => {
+        await click("Refresh");
+        await page.waitForFunction(() => !document.querySelector("#refresh").disabled);
+      };
+      await click("Hermes");
+      assert.deepEqual(requests.filter(([, endpoint]) => endpoint.startsWith("/api/hermes/")), []);
+      await machine.selectOption("east");
+      await panel.getByText("This machine has no approved discovery roots.", { exact: false }).waitFor();
+      await click("Add profile manually");
+      assert.equal(await page.getByLabel("Machine ID", { exact: true }).inputValue(), "east");
+      await page.getByText("This helper supports display names and check-policy.", { exact: true }).waitFor();
+      await page.getByLabel("Node policy file", { exact: true }).fill(policyPath("east"));
+      await page.getByLabel("Resource ID", { exact: true }).fill("manual-profile");
+      await page.getByLabel("Profile, Home or file (optional)", { exact: true }).fill(path.join(fixtureRoot, "manual"));
+      await page.getByLabel("Display name (optional)", { exact: true }).fill("Reviewed Manual");
+      await click("Build instructions");
+      const manual = await page.locator("#plan pre").first().innerText();
+      assert(!manual.startsWith('id = "east"'));
+      assert.match(manual, /display_name = "Reviewed Manual"/);
+      assert.match(await page.locator("#plan pre").last().innerText(), /check-policy east/);
+      add("east", manual);
+      await click("Hermes");
+      await refresh();
+      await content.getByText("Reviewed Manual", { exact: true }).waitFor();
+      assert.equal(await content.getByText("Private off-root label", { exact: true }).count(), 0);
+
+      for (const node of ["east", "west"]) {
+        add(node, `[[hermes_root]]\nid = "user"\npath = ${JSON.stringify(path.join(fixtureRoot, node + "-hermes"))}`);
+      }
+      await refresh();
+      await options().getByRole("option", { name: "East Default (default) · Discovered" }).waitFor({ state: "attached" });
+      assert.deepEqual(requests.filter(([, endpoint]) => endpoint === "/api/hermes/west"), []);
+      await panel.getByRole("searchbox", { name: "Search Hermes profiles" }).fill("Shared Ω");
+      assert.equal(await options().getByRole("option").count(), 2);
+      await options().selectOption("atlas");
+      await panel.getByText("east / user / atlas", { exact: true }).waitFor();
+      await panel.getByText("Review policy addition", { exact: true }).press("Enter");
+      const addition = await panel.getByLabel("Policy addition", { exact: true }).inputValue();
+      assert.match(addition, /id = "user.atlas"/);
+      assert.match(addition, /east-hermes\/profiles\/atlas/);
+      assert.doesNotMatch(addition, /unit|control|Never Discover Me|ForbiddenConfigName/);
+      add("east", addition);
+      await page.reload();
+      await signIn();
+      await machine.selectOption("east");
+      await options().getByRole("option", { name: "Shared Ω Name (atlas) · Registered" }).waitFor({ state: "attached" });
+      await options().selectOption("atlas");
+      assert(await panel.getByText("Current policy resources: user.atlas.", { exact: true }).isVisible());
+      await content.getByText("Shared Ω Name", { exact: true }).waitFor();
+      const east = (await read("fleet")).find((m) => m.id === "east");
+      const registered = east.resources.find((r) => r.id === "user.atlas");
+      assert.deepEqual(registered.actions, []);
+      assert(east.resources.some((r) => r.id === "chat"));
+      await click("Applications");
+      assert(await page.getByRole("button", { name: "Open Atlas Chat", exact: true }).isVisible());
+      await click("Hermes");
+      await machine.selectOption("west");
+      await options().getByRole("option", { name: "Shared Ω Name (atlas) · Discovered" }).waitFor({ state: "attached" });
+      await options().selectOption("atlas");
+      assert(await panel.getByText("west / user / atlas", { exact: true }).isVisible());
+      await machine.selectOption("east");
+      await options().getByRole("option", { name: "Shared Ω Name (atlas) · Registered" }).waitFor({ state: "attached" });
+      write("east-hermes/profiles/atlas/profile.yaml", "display_name: Brighter Atlas\n");
+      await refresh();
+      await options().getByRole("option", { name: "Brighter Atlas (atlas) · Registered" }).waitFor({ state: "attached" });
+      fs.renameSync(path.join(fixtureRoot, "east-hermes/profiles/atlas"), path.join(fixtureRoot, "east-hermes/profiles/atlas-next"));
+      await refresh();
+      await options().getByRole("option", { name: "Brighter Atlas (atlas-next) · Discovered" }).waitFor({ state: "attached" });
+      assert(await content.getByText("Path missing", { exact: true }).count() > 0);
+      assert.deepEqual(requests.filter(([method]) => method === "POST"), []);
+      assert.deepEqual(await read("history"), []);
+      await page.setViewportSize({ width: 320, height: 740 });
+      await noOverflow();
+    });
+  },
+);
+
+test(
+  "Manual Hermes capability belongs to the current machine and setup alone performs no action",
+  { timeout: 30000 },
+  async () => {
+    await withFleet(async ({ page, click, read }) => {
+      const requests = [];
+      page.on("request", (r) => requests.push([r.method(), new URL(r.url()).pathname]));
+      let release, entered;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const began = new Promise((resolve) => { entered = resolve; });
+      await page.route("**/api/hermes/east", async (route) => {
+        entered();
+        await pending;
+        await route.fulfill({ json: { node: "east", roots: [], labels: {} } });
+      });
+      await page.route("**/api/hermes/west", (route) => route.fulfill({ status: 503 }));
+      try {
+        await click("Setup");
+        await page.getByLabel("Task").selectOption("hermes");
+        await began;
+        const node = page.getByLabel("Machine ID", { exact: true });
+        const display = page.getByLabel("Display name (optional)", { exact: true });
+        assert(await display.isDisabled());
+        await node.fill("west");
+        await page.getByText("This helper could not be confirmed.", { exact: false }).waitFor();
+        const loaded = page.waitForResponse((r) => r.url().endsWith("/api/hermes/east"));
+        release();
+        await loaded;
+        assert(await display.isDisabled());
+        await page.getByLabel("Node policy file", { exact: true }).fill("/srv/node.toml");
+        await page.getByLabel("Resource ID", { exact: true }).fill("atlas");
+        await page.getByLabel("Profile, Home or file (optional)", { exact: true }).fill("/srv/hermes/profiles/atlas");
+        await click("Build instructions");
+        assert.doesNotMatch(await page.locator("#plan").innerText(), /display_name|check-policy/);
+        assert.match(await page.locator("#plan").innerText(), /"op":"inventory","node":"west"/);
+        await node.fill("east");
+        await page.getByText("This helper supports display names and check-policy.", { exact: true }).waitFor();
+        await display.fill("Atlas Display");
+        await click("Build instructions");
+        assert.match(await page.locator("#plan").innerText(), /display_name = "Atlas Display"/);
+        await node.fill("west");
+        await page.getByText("This helper could not be confirmed.", { exact: false }).waitFor();
+        await click("Build instructions");
+        assert.doesNotMatch(await page.locator("#plan").innerText(), /Atlas Display|display_name|check-policy/);
+        assert(requests.every(([method]) => method === "GET"));
+        assert.deepEqual(await read("history"), []);
+      } finally {
+        release();
+      }
     });
   },
 );

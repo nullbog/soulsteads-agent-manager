@@ -20,6 +20,7 @@ struct Manager {
     host: String,
     auth: String,
     readers: Semaphore,
+    discovery_readers: Semaphore,
     journal: std::sync::Mutex<crate::journal::Journal>,
 }
 type App = Arc<Manager>;
@@ -73,6 +74,43 @@ async fn inventory(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
         out[i] = m;
     }
     Ok(Json(out))
+}
+async fn discover_hermes(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+) -> Result<Json<crate::hermes::Discovery>, Code> {
+    read_hermes(&app, &node, None).await
+}
+async fn review_hermes(
+    State(app): State<App>,
+    axum::extract::Path((node, root, profile)): axum::extract::Path<(String, String, String)>,
+) -> Result<Json<crate::hermes::Discovery>, Code> {
+    let review = crate::hermes::Review { root, profile };
+    if !review.is_valid() {
+        return Err(Code::BAD_REQUEST);
+    }
+    read_hermes(&app, &node, Some(review)).await
+}
+async fn read_hermes(
+    app: &App,
+    node: &str,
+    review: Option<crate::hermes::Review>,
+) -> Result<Json<crate::hermes::Discovery>, Code> {
+    let machine = app
+        .fleet
+        .machine
+        .iter()
+        .find(|m| m.id == node)
+        .ok_or(Code::NOT_FOUND)?;
+    let _permit = app
+        .discovery_readers
+        .try_acquire()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    machine
+        .discover_hermes(&app.root, review)
+        .await
+        .map(Json)
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)
 }
 fn configuration(root: PathBuf) -> Result<(PathBuf, String, Fleet)> {
     let root = root.canonicalize()?;
@@ -156,6 +194,7 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         host: host.to_owned(),
         auth: format!("Bearer {key}"),
         readers: Semaphore::new(2),
+        discovery_readers: Semaphore::new(2),
     });
     let router = Router::new()
         .route(
@@ -194,6 +233,8 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
             get(|State(app): State<App>| async move { Json(json!(app.fleet.app)) }),
         )
         .route("/api/fleet", get(inventory))
+        .route("/api/hermes/{node}", get(discover_hermes))
+        .route("/api/hermes/{node}/{root}/{profile}", get(review_hermes))
         .route("/api/act", axum::routing::post(act))
         .route("/api/history", get(history))
         .layer(DefaultBodyLimit::max(4096))

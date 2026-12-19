@@ -1,8 +1,9 @@
 "use strict";
 // Plans stay in the operator's browser. No SSH destination, path or command is sent to the API.
-function setupGuide(out, products) {
+function setupGuide(out, products, defaults = null, checkHermesHelper) {
   const tasks = {
     register: "Register a machine or component",
+    hermes: "Add a Hermes profile to an existing machine",
     create: "Create an Agent Home",
     import: "Migrate from Hermes",
     openclaw: "Migrate from OpenClaw",
@@ -19,6 +20,7 @@ function setupGuide(out, products) {
     kind: ["Component", Object.keys(products)],
     id: ["Resource ID", "atlas"],
     agent: ["Logical agent ID (optional)", ""],
+    display: ["Display name (optional)", ""],
     name: ["Home name", "atlas"],
     unit: ["User service (optional)", ""],
     port: ["Loopback TCP port", ""],
@@ -56,6 +58,7 @@ function setupGuide(out, products) {
       "port",
       "app",
     ],
+    hermes: ["node", "policy", "id", "agent", "display", "location"],
     create: ["name", "runtime", "dest", "cli"],
     import: ["source", "profile", "name", "runtime", "dest", "cli"],
     openclaw: ["workspace", "name", "runtime", "dest", "cli"],
@@ -83,7 +86,13 @@ function setupGuide(out, products) {
   const plan = element("div");
   plan.id = "plan";
   plan.setAttribute("aria-live", "polite");
-  form.append(heading, inputs, submit, plan);
+  const capability = element("div");
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const retry = element("button", "Check helper again");
+  retry.type = "button";
+  capability.append(status, retry);
+  form.append(heading, inputs, capability, submit, plan);
   out.append(
     element(
       "p",
@@ -91,6 +100,31 @@ function setupGuide(out, products) {
     ),
     form,
   );
+  let helperCheck = 0;
+  let namedFor = "";
+  async function checkHelper() {
+    const check = ++helperCheck;
+    const { node, display } = form.elements;
+    const selected = node.value;
+    namedFor = "";
+    display.disabled = true;
+    plan.replaceChildren();
+    retry.disabled = true;
+    status.textContent = "Checking helper support. A compatible addition without a display name is available.";
+    const canCheck = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(selected) && checkHermesHelper;
+    const supported = canCheck && await checkHermesHelper(selected);
+    if (check !== helperCheck || !form.isConnected || task.value !== "hermes" || node.value !== selected) return;
+    retry.disabled = false;
+    if (plan.childElementCount && supported)
+      status.textContent = "This helper supports display names. Build instructions again to use a name.";
+    else if (supported)
+      status.textContent = "This helper supports display names and check-policy.";
+    else
+      status.textContent = "This helper could not be confirmed. The compatible addition uses the resource ID as its name. An updated helper is needed for display names.";
+    if (supported) namedFor = selected;
+    display.disabled = !supported;
+  }
+  retry.onclick = checkHelper;
   function registerFields() {
     const { kind, scope } = form.elements;
     for (const name of ["agent", "unit", "location", "app", "access"]) {
@@ -102,6 +136,9 @@ function setupGuide(out, products) {
     }
   }
   function reset() {
+    ++helperCheck;
+    namedFor = "";
+    capability.hidden = task.value !== "hermes";
     plan.replaceChildren();
     inputs.replaceChildren();
     for (const f of layout[task.value]) {
@@ -113,7 +150,7 @@ function setupGuide(out, products) {
         const labels = f === "kind" ? products : f === "scope" ? registration : {};
         for (const x of initial) i.add(new Option(labels[x] ?? x, x));
         if (f === "kind") i.value = "home";
-      } else i.value = initial;
+      } else i.value = f === "node" && defaults?.node ? defaults.node : initial;
       if (f === "port") {
         i.inputMode = "numeric";
         i.placeholder = "1–65535";
@@ -126,10 +163,15 @@ function setupGuide(out, products) {
       form.elements.kind.onchange = registerFields;
       form.elements.scope.onchange = registerFields;
     }
+    if (task.value === "hermes") checkHelper();
   }
   task.onchange = reset;
+  if (defaults?.kind === "hermes") task.value = "hermes";
   reset();
-  form.oninput = () => plan.replaceChildren();
+  form.oninput = (event) => {
+    plan.replaceChildren();
+    if (task.value === "hermes" && event.target.name === "node") checkHelper();
+  };
   form.onsubmit = (e) => {
     e.preventDefault();
     plan.replaceChildren();
@@ -138,7 +180,7 @@ function setupGuide(out, products) {
     for (const [f, s] of Object.entries(v)) {
       if (
         !s &&
-        ["agent", "unit", "port", "app", "location", "transfer", "sha"].includes(f)
+        ["agent", "display", "unit", "port", "app", "location", "transfer", "sha"].includes(f)
       )
         continue;
       let valid = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(s);
@@ -158,6 +200,11 @@ function setupGuide(out, products) {
         valid = /^[a-z0-9][a-z0-9_-]{0,63}$/.test(s);
         guidance =
           "Use 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.";
+      }
+      if (f === "display") {
+        valid = s === s.trim() && [...s].length <= 64
+          && !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(s);
+        guidance = "Use up to 64 characters without surrounding whitespace or control characters.";
       }
       if (
         [
@@ -198,6 +245,11 @@ function setupGuide(out, products) {
                 ["127.0.0.1", "localhost"].includes(u.hostname)));
         } catch {}
       }
+      if (mode === "hermes" && ["location", "policy"].includes(f)) {
+        valid = s.length <= 512 && s.startsWith("/") && !/[\p{Cc}]/u.test(s)
+          && s.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
+        guidance = "Use a physical absolute path on the selected machine.";
+      }
       if (!valid) {
         plan.textContent = `Check ${fields[f][0]}. ${guidance}`;
         return;
@@ -207,6 +259,32 @@ function setupGuide(out, products) {
       plan.append(element("h2", title), element("p", note));
       if (code) plan.append(element("pre", code));
     };
+    if (mode === "hermes") {
+      if (!v.location) {
+        plan.textContent = "Enter the exact profile home, including the profile directory for a named profile.";
+        return;
+      }
+      const quoteShell = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+      const current = namedFor === v.node;
+      const resource = [
+        "[[resource]]",
+        `id = "${v.id}"`,
+        'kind = "hermes"',
+        `path = ${JSON.stringify(v.location)}`,
+        v.agent && `agents = ["${v.agent}"]`,
+        current && v.display && `display_name = ${JSON.stringify(v.display)}`,
+      ].filter(Boolean).join("\n");
+      const staging = quoteShell(v.policy + ".staged");
+      const command = current
+        ? `soulsteads-agent-manager check-policy ${v.node} ${staging}`
+        : `printf '%s\\n' ${quoteShell(JSON.stringify({ op: "inventory", node: v.node }))} | soulsteads-agent-manager node ${staging}`;
+      step("Stage one profile", `On ${v.node}, confirm that ${v.policy} is the existing helper policy. Make a private staging copy with the .staged suffix, use an unused resource ID, and append this observation to the copy. Keep the original machine ID, resources and bindings.`, resource);
+      step("Validate the staged policy", current
+        ? "Run the check on the owner machine with its active helper version."
+        : "Use the active helper on the owner machine. This read-only inventory checks the staged policy. Verify that its output includes your resource ID. This addition uses the resource ID as its name.", command);
+      step("Activate and refresh", "Only after validation succeeds, wait for pending actions, preserve a backup, and install the checked policy at the existing path with the original ownership and permissions. Refresh Manager and choose the same machine in Hermes.");
+      return;
+    }
     if (mode === "register") {
       if (!v.location && !v.unit && !v.port) {
         plan.textContent =

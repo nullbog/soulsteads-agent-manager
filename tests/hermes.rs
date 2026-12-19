@@ -244,3 +244,142 @@ fn refuses_noncanonical_root_spellings() {
         );
     }
 }
+
+fn query_policy(policy: &Path, request: Value) -> Output {
+    let mut child = Command::new(MANAGER)
+        .arg("node")
+        .arg(policy)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{request}").unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn discovery_returns_only_approved_names_and_requires_an_exact_review_to_share_a_path() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let root = parent.join("hermes roots");
+    let rogue = parent.join("unapproved");
+    for profile in [
+        root.clone(),
+        root.join("profiles/atlas"),
+        root.join("profiles/linked"),
+        root.join("profiles/oversized"),
+        root.join("profiles/malformed"),
+        root.join("profiles/old"),
+        rogue.clone(),
+    ] {
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            profile.join("config.yaml"),
+            "agent: {name: SECRET_CONFIG_NAME}",
+        )
+        .unwrap();
+    }
+    fs::write(root.join("profile.yaml"), "display_name: Default Ω\n").unwrap();
+    fs::write(
+        root.join("profiles/atlas/profile.yaml"),
+        "previous_names: [old-atlas]\nui_meta: {display_name: hidden}\ndisplay_name: 'Shared Ω'\n",
+    )
+    .unwrap();
+    fs::write(
+        rogue.join("profile.yaml"),
+        "display_name: SECRET_ROGUE_NAME\n",
+    )
+    .unwrap();
+    symlink(
+        rogue.join("profile.yaml"),
+        root.join("profiles/linked/profile.yaml"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("profiles/oversized/profile.yaml"),
+        "x".repeat(9000),
+    )
+    .unwrap();
+    fs::write(
+        root.join("profiles/malformed/profile.yaml"),
+        "display_name: [unterminated",
+    )
+    .unwrap();
+    fs::create_dir(root.join("profiles/.deleted")).unwrap();
+    fs::write(root.join("profiles/.deleted/old"), "").unwrap();
+
+    let policy = parent.join("policy.toml");
+    let initial = format!(
+        "id='east'\n[[resource]]\nid='default'\nkind='hermes'\npath={}\n\
+         [[resource]]\nid='off-root'\nkind='hermes'\npath={}\ndisplay_name='Manual'\n\
+         [[hermes_root]]\nid='human'\npath={}\n",
+        json!(root),
+        json!(rogue),
+        json!(root),
+    );
+    fs::write(&policy, initial).unwrap();
+    let report = query_policy(&policy, json!({"op": "discoverhermes", "node": "east"}));
+    assert!(report.status.success());
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(
+        report["labels"],
+        json!({"default": "Default Ω", "off-root": "Manual"})
+    );
+    assert!(!report.to_string().contains(parent.to_str().unwrap()));
+    assert!(!report.to_string().contains("SECRET"));
+    let profiles = report["roots"][0]["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 5);
+    assert_eq!(profiles[0]["id"], "atlas");
+    assert_eq!(profiles[0]["display_name"], "Shared Ω");
+    assert_eq!(profiles[1]["registered"], json!(["default"]));
+    for name in ["linked", "malformed", "oversized"] {
+        let profile = profiles.iter().find(|p| p["id"] == name).unwrap();
+        assert!(profile["display_name"].is_null());
+    }
+    let review = |profile: &str| {
+        query_policy(
+            &policy,
+            json!({"op": "discoverhermes", "node": "east", "review": {"root": "human", "profile": profile}}),
+        )
+    };
+    let result: Value = serde_json::from_slice(&review("atlas").stdout).unwrap();
+    assert_eq!(
+        result["draft"],
+        json!({
+            "resource": "human.atlas", "agent": "east.human.atlas", "path": root.join("profiles/atlas"),
+        })
+    );
+    assert_eq!(result["roots"], json!([]));
+    assert_eq!(result["labels"], json!({}));
+    assert!(
+        serde_json::from_slice::<Value>(&review("default").stdout)
+            .unwrap()
+            .get("draft")
+            .is_none()
+    );
+    assert!(
+        serde_json::from_slice::<Value>(&review("old").stdout)
+            .unwrap()
+            .get("draft")
+            .is_none()
+    );
+    assert!(!review("../unapproved").status.success());
+    let arbitrary_path = query_policy(
+        &policy,
+        json!({"op": "discoverhermes", "node": "east", "path": rogue}),
+    );
+    assert!(!arbitrary_path.status.success());
+
+    // The ordinary inventory wire shape stays compatible with existing consoles.
+    let inventory = query_policy(&policy, json!({"op": "inventory", "node": "east"}));
+    assert!(inventory.status.success());
+    let inventory = String::from_utf8(inventory.stdout).unwrap();
+    assert!(
+        !inventory.contains("display_name")
+            && !inventory.contains("SECRET")
+            && !inventory.contains("roots")
+    );
+}

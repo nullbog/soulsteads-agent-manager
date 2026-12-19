@@ -70,6 +70,26 @@ The command does not bind a port, create an activity database, run native checks
 
 ### Hermes across machines
 
+Open **Hermes** and select a machine. Manager automatically asks that machine's existing helper to report eligible profiles from approved Hermes roots. A machine with no approved roots shows **Enable discovery on this machine**. You can use **Add profile manually** even when discovery is off.
+
+On the machine that owns Hermes, append an approved parent root to the existing helper policy. For an SSH machine, change the policy on the remote machine that the existing pinned SSH alias and forced helper command already reach. Give that account read access only to the roots it should report. A new console can still read ordinary inventory from older helpers. Install a discovery-capable helper before adding the new policy keys. No additional SSH access, gateway control, or profile startup is needed.
+
+```toml
+[[hermes_root]]
+id = "user"
+path = "/srv/hermes"
+```
+
+Choose an ID unique within that machine and keep it stable. Set an absolute physical parent directory for each root. The helper checks up to four nonoverlapping roots, each with up to 128 profiles. It admits a regular `config.yaml` marker for default or a canonical direct child of `profiles/`. Symlinked roots and other ambiguous bindings require manual review. The selected-machine catalog returns profile IDs and optional names from bounded `profile.yaml` metadata. It does not read `config.yaml` contents, environment, credentials, aliases or sessions. The catalog does not include profile paths. **Review policy addition** requests the path for that exact candidate and prints an observation-only snippet.
+
+For discovered entries, choose the profile and verify the machine ID, root ID and canonical profile ID before reviewing the policy addition. Reopening the review asks the owning helper to recheck the candidate. For manual entries, enter the existing policy filename, exact profile home, unused resource ID and optional logical ID. The manual path and form values stay in the browser. Manager checks the selected machine's helper before enabling an optional display name. The name overrides the presentation name and does not change grouping, controls or identity. For a registered profile outside approved roots, Manager uses its explicit label or resource ID without reading the profile's metadata.
+
+On the owner machine, make a private staging copy of the existing policy. Append just the reviewed resource to that copy and keep the machine ID, other resources, and bindings. With an updated helper, run `soulsteads-agent-manager check-policy MACHINE /absolute/path/to/node.toml.staged`. If the helper cannot be confirmed, the compatible snippet omits the display name and gives the exact command to send a read-only inventory request to the active helper binary against the staged file. Confirm the inventory includes the new resource ID. Neither check starts a service. After validation, wait for pending actions, preserve a backup, and install the staged policy at the existing path with its original ownership and permissions.
+
+**Refresh** and verify the selected machine, discovered canonical profile ID and registered resource ID. The helper reads its policy for each request, so policy edits do not require a restart. Duplicate names are disambiguated by canonical ID and machine. A presentation rename keeps its registration. A renamed canonical directory remains a new candidate while the old registered path can report missing. Review the two entries and their bindings before changing a registration. [SSH configuration](#additional-machines)
+
+#### Command-line planner
+
 Start read-only. On each approved machine, run the planner as the account that owns Hermes. Use a trusted, stable directory and the machine ID from `fleet.toml` (`east` here, `local` for an installer-created node). Pass the absolute, physical **parent Hermes home**, not a named profile's home. Set `manager` to the absolute path of the installed binary on that machine. Run the first command to review the profiles. Use the second only for a Linux gateway whose routing you have confirmed.
 
 ```sh

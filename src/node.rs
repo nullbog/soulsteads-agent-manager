@@ -1,3 +1,4 @@
+use crate::hermes::{self, Discovery, Root};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +21,8 @@ pub fn valid(s: &str) -> bool {
 struct Policy {
     id: String,
     resource: Vec<Resource>,
+    #[serde(default)]
+    hermes_root: Vec<Root>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +37,7 @@ struct Resource {
     port: Option<u16>,
     #[serde(default)]
     agents: Vec<String>,
+    display_name: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +57,11 @@ pub enum Kind {
 pub enum Request {
     Inventory {
         node: String,
+    },
+    DiscoverHermes {
+        node: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<hermes::Review>,
     },
     Act {
         node: String,
@@ -397,6 +406,36 @@ pub(crate) fn policy_ids(file: &Path, node: &str) -> Result<HashSet<String>> {
     Ok(policy.resource.into_iter().map(|r| r.id).collect())
 }
 
+pub(crate) fn discover_hermes(
+    file: &Path,
+    node: &str,
+    review: Option<&hermes::Review>,
+) -> Result<Discovery> {
+    ensure!(
+        review.is_none_or(hermes::Review::is_valid),
+        "invalid Hermes review selection"
+    );
+    let text = read_regular_file(file, "node policy")?;
+    let policy = parse_policy(&text, node)?;
+    let profiles = policy
+        .resource
+        .iter()
+        .filter_map(|r| {
+            if r.kind != Kind::Hermes {
+                return None;
+            }
+            Some((r.id.as_str(), r.path.as_deref()?, r.display_name.as_deref()))
+        })
+        .collect::<Vec<_>>();
+    let ids = policy.resource.iter().map(|r| r.id.as_str()).collect();
+    let result = hermes::discover(node, &policy.hermes_root, &profiles, &ids, review);
+    ensure!(
+        read_regular_file(file, "node policy")? == text,
+        "node policy changed during discovery"
+    );
+    Ok(result)
+}
+
 fn validate(policy: &Policy, node: &str) -> Result<()> {
     ensure!(
         valid(node)
@@ -404,9 +443,18 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
             && (1..=MAX_INVENTORY_RESOURCES).contains(&policy.resource.len()),
         "invalid node"
     );
+    hermes::validate_roots(&policy.hermes_root)?;
     let mut ids = HashSet::new();
     let mut units = HashSet::new();
     for r in &policy.resource {
+        ensure!(
+            r.display_name
+                .as_deref()
+                .is_none_or(|label| r.kind == Kind::Hermes
+                    && r.path.is_some()
+                    && hermes::valid_label(label)),
+            "invalid Hermes display name"
+        );
         ensure!(
             valid(&r.id)
                 && ids.insert(&r.id)
@@ -484,6 +532,7 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
     handle.read_to_string(&mut text)?;
     let node = match &request {
         Request::Inventory { node } | Request::Act { node, .. } => node.clone(),
+        Request::DiscoverHermes { .. } => anyhow::bail!("expected an inventory or service request"),
     };
     let policy = parse_policy(&text, &node)?;
     let mut resources = Vec::new();
@@ -497,6 +546,7 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
             }))
             .await?;
         }
+        Request::DiscoverHermes { .. } => unreachable!(),
         Request::Act {
             id,
             action,

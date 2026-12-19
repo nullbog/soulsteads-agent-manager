@@ -1,4 +1,4 @@
-//! Explicit local onboarding. No configuration contents, environment or sessions are read.
+//! Descriptor-bound onboarding. Only the profile presentation label is read.
 use crate::node::{valid, validate_plan};
 use anyhow::{Context, Result, ensure};
 use rustix::{
@@ -9,8 +9,21 @@ use rustix::{
 use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write,
+    io::Read,
     path::{Component, Path, PathBuf},
 };
+
+use serde::{Deserialize, Serialize};
+use yaml_rust2::{
+    Yaml,
+    parser::{Event, Parser},
+    scanner::TScalarStyle,
+};
+
+pub const MAX_ROOTS: usize = 4;
+pub const MAX_PROFILES: usize = 128;
+const MAX_ENTRIES: usize = 512;
+const MAX_METADATA: u64 = 8192;
 
 const REBOUND: &str = "Hermes directory binding changed during inventory";
 
@@ -57,6 +70,42 @@ impl Directory {
         Ok(marker)
     }
 
+    fn label(&self) -> Option<String> {
+        let snapshot = self.entry("profile.yaml").ok()??;
+        if file_type(&snapshot) != FileType::RegularFile || snapshot.st_nlink != 1 {
+            return None;
+        }
+        let fd = openat(
+            &self.fd,
+            "profile.yaml",
+            OFlags::NONBLOCK | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let bound = fstat(&fd).ok()?;
+        if file_type(&bound) != FileType::RegularFile || !same_inode(&snapshot, &bound) {
+            return None;
+        }
+        let mut file = std::fs::File::from(fd);
+        let mut metadata = String::new();
+        (&mut file)
+            .take(MAX_METADATA + 1)
+            .read_to_string(&mut metadata)
+            .ok()?;
+        let after = fstat(&file).ok()?;
+        let current = self.entry("profile.yaml").ok()??;
+        if metadata.len() as u64 > MAX_METADATA
+            || !same_inode(&bound, &current)
+            || !same_inode(&bound, &after)
+            || after.st_nlink != 1
+            || (bound.st_mtime, bound.st_mtime_nsec, bound.st_size)
+                != (after.st_mtime, after.st_mtime_nsec, after.st_size)
+        {
+            return None;
+        }
+        parse_label(&metadata)
+    }
+
     fn profiles(&self) -> Result<Option<Self>> {
         self.entry("profiles")?
             .map(|stat| self.open_checked("profiles", &stat))
@@ -76,7 +125,7 @@ fn open_root(root: &Path) -> Result<Vec<Directory>> {
     let mut chain = vec![Directory::open(CWD, "/")?];
     for component in root.components().skip(1) {
         let Component::Normal(name) = component else {
-            anyhow::bail!("use an absolute physical Hermes home without path aliases");
+            anyhow::bail!("use an absolute physical parent Hermes home without path aliases");
         };
         let dir = Directory::open(&chain.last().unwrap().fd, name)?;
         ensure!(
@@ -139,18 +188,125 @@ fn check_binding(
     }
 }
 
-pub fn plan(node: &str, root: &Path, gateway: Option<&str>, linked: &[String]) -> Result<String> {
+pub(crate) fn approved_root(root: &Path) -> bool {
     let lexical: PathBuf = root.components().collect();
-    ensure!(
-        valid(node) && root.is_absolute() && lexical.as_os_str() == root.as_os_str(),
-        "use a machine ID and an absolute physical Hermes home"
-    );
-    ensure!(
-        !root
+    root.is_absolute()
+        && root != Path::new("/")
+        && lexical.as_os_str() == root.as_os_str()
+        && root
+            .to_str()
+            .is_some_and(|p| p.len() <= 512 && !p.chars().any(char::is_control))
+        && !root
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|name| name.eq_ignore_ascii_case("profiles")),
-        "use the parent Hermes home, not a named profile root"
+            .is_some_and(|name| name.eq_ignore_ascii_case("profiles"))
+}
+
+pub(crate) fn valid_label(s: &str) -> bool {
+    !s.is_empty()
+        && s == s.trim()
+        && s.chars().count() <= 64
+        && !s.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+fn yaml_string(value: String, style: TScalarStyle) -> Option<String> {
+    if style != TScalarStyle::Plain {
+        return Some(value);
+    }
+    Yaml::from_str(&value).into_string()
+}
+
+fn parse_label(metadata: &str) -> Option<String> {
+    let mut parser = Parser::new_from_str(metadata);
+    if parser.next_token().ok()?.0 != Event::StreamStart
+        || parser.next_token().ok()?.0 != Event::DocumentStart
+        || !matches!(parser.next_token().ok()?.0, Event::MappingStart(0, None))
+    {
+        return None;
+    }
+    let mut depth = 0;
+    let mut key = true;
+    let mut display = false;
+    let mut seen = false;
+    let mut label = None;
+    loop {
+        let event = parser.next_token().ok()?.0;
+        match event {
+            Event::Scalar(value, style, 0, None) if depth == 0 => {
+                let value = yaml_string(value, style);
+                if key {
+                    display = value.as_deref() == Some("display_name");
+                    if display {
+                        if seen {
+                            return None;
+                        }
+                        seen = true;
+                    }
+                } else if display {
+                    let value = value?.trim().to_owned();
+                    label = valid_label(&value).then_some(value);
+                }
+                key = !key;
+            }
+            Event::MappingStart(0, None) | Event::SequenceStart(0, None) => {
+                if depth == 0 {
+                    if key || display {
+                        return None;
+                    }
+                    key = true;
+                }
+                depth += 1;
+                if depth > 12 {
+                    return None;
+                }
+            }
+            Event::MappingEnd if depth == 0 => break,
+            Event::MappingEnd | Event::SequenceEnd if depth > 0 => depth -= 1,
+            Event::Scalar(_, _, 0, None) if depth > 0 => {}
+            _ => return None,
+        }
+    }
+    if key
+        && parser.next_token().ok()?.0 == Event::DocumentEnd
+        && parser.next_token().ok()?.0 == Event::StreamEnd
+    {
+        label
+    } else {
+        None
+    }
+}
+
+struct Scan {
+    chain: Vec<Directory>,
+    named: Option<Directory>,
+    deleted: Option<Directory>,
+    profiles: BTreeMap<String, Selection>,
+}
+
+impl Scan {
+    fn recheck_discovery(&self, root: &Path) -> Result<()> {
+        check_binding(root, &self.chain, self.named.as_ref(), &self.profiles)?;
+        if let Some(named) = &self.named {
+            match (&self.deleted, named.entry(".deleted")?) {
+                (None, None) => {}
+                (Some(original), Some(current)) if same_inode(&original.stat, &current) => {
+                    for id in self.profiles.keys().filter(|id| id.as_str() != "default") {
+                        ensure!(original.entry(id)?.is_none(), "{REBOUND}");
+                    }
+                }
+                _ => anyhow::bail!("{REBOUND}"),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan(root: &Path, discovery: bool) -> Result<Scan> {
+    ensure!(
+        approved_root(root),
+        "use an absolute physical parent Hermes home"
     );
     let chain = open_root(root)?;
     let root_dir = chain.last().unwrap();
@@ -162,7 +318,14 @@ pub fn plan(node: &str, root: &Path, gateway: Option<&str>, linked: &[String]) -
         profiles.insert("default".to_string(), Selection { dir: None, marker });
     }
     let named = root_dir.profiles()?;
+    let mut deleted = None;
     if let Some(dir) = &named {
+        if discovery {
+            deleted = dir
+                .entry(".deleted")?
+                .map(|stat| dir.open_checked(".deleted", &stat))
+                .transpose()?;
+        }
         let mut identities: HashSet<_> = chain
             .iter()
             .map(|d| (d.stat.st_dev, d.stat.st_ino))
@@ -171,13 +334,25 @@ pub fn plan(node: &str, root: &Path, gateway: Option<&str>, linked: &[String]) -
             identities.insert((dir.stat.st_dev, dir.stat.st_ino)),
             "directory alias in Hermes inventory"
         );
-        for entry in Dir::read_from(&dir.fd)? {
+        for (index, entry) in Dir::read_from(&dir.fd)?.enumerate() {
+            ensure!(
+                !discovery || index < MAX_ENTRIES,
+                "too many directory entries in Hermes inventory"
+            );
             let entry = entry?;
             let name = entry.file_name();
             if name.to_bytes().starts_with(b".") {
                 continue;
             }
             let name = name.to_str().context("non-UTF-8 profile name")?;
+            if discovery
+                && (!canonical_id(name)
+                    || deleted
+                        .as_ref()
+                        .is_some_and(|d| !matches!(d.entry(name), Ok(None))))
+            {
+                continue;
+            }
             let stat = dir.entry(name)?.context(REBOUND)?;
             let kind = file_type(&stat);
             ensure!(
@@ -214,31 +389,45 @@ pub fn plan(node: &str, root: &Path, gateway: Option<&str>, linked: &[String]) -
                 "ambiguous profile name"
             );
             ensure!(
-                profiles.len() <= 128,
+                profiles.len() <= MAX_PROFILES,
                 "too many profiles for a single policy"
             );
         }
     }
+    Ok(Scan {
+        chain,
+        named,
+        deleted,
+        profiles,
+    })
+}
+
+fn profile_path(root: &Path, name: &str) -> PathBuf {
+    if name == "default" {
+        root.to_owned()
+    } else {
+        root.join("profiles").join(name)
+    }
+}
+
+pub fn plan(node: &str, root: &Path, gateway: Option<&str>, linked: &[String]) -> Result<String> {
+    ensure!(valid(node), "use a machine ID");
+    let Scan {
+        chain,
+        named,
+        profiles,
+        ..
+    } = scan(root, false)?;
     ensure!(!profiles.is_empty(), "no profile config markers found");
     let mut output = format!("# Local Hermes policy draft; review before use.\nid = \"{node}\"\n");
-    for (name, profile) in &profiles {
+    for name in profiles.keys() {
         let agent = format!("{node}.{name}");
         ensure!(
             valid(&agent),
             "machine-qualified profile ID too long; use a shorter machine ID or manual policy"
         );
-        let named_path;
-        let path = if profile.dir.is_some() {
-            named_path = root.join("profiles").join(name);
-            named_path.as_path()
-        } else {
-            root
-        };
+        let path = profile_path(root, name);
         let path = path.to_str().context("use a UTF-8 root")?;
-        ensure!(
-            !path.chars().any(char::is_control),
-            "control character in path"
-        );
         writeln!(
             output,
             "\n[[resource]]\nid = \"{name}\"\nkind = \"hermes\"\npath = {}\nagents = [\"{agent}\"]",
@@ -273,6 +462,242 @@ pub fn plan(node: &str, root: &Path, gateway: Option<&str>, linked: &[String]) -
     tests::before_output();
     check_binding(root, &chain, named.as_ref(), &profiles)?;
     Ok(output)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+    id: String,
+    path: PathBuf,
+}
+
+pub fn validate_roots(roots: &[Root]) -> Result<()> {
+    ensure!(roots.len() <= MAX_ROOTS, "too many Hermes roots");
+    for (index, root) in roots.iter().enumerate() {
+        ensure!(
+            valid(&root.id) && root.id.len() <= 24 && approved_root(&root.path),
+            "invalid Hermes root"
+        );
+        ensure!(
+            roots[..index].iter().all(|previous| previous.id != root.id
+                && !root.path.starts_with(&previous.path)
+                && !previous.path.starts_with(&root.path)),
+            "duplicate or overlapping Hermes roots"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discovery {
+    pub node: String,
+    pub roots: Vec<RootObservation>,
+    pub labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    resource: String,
+    agent: String,
+    path: PathBuf,
+}
+
+impl Draft {
+    fn valid(&self, node: &str, review: &Review) -> bool {
+        let resource = format!("{}.{}", review.root, review.profile);
+        let base = if review.profile == "default" {
+            Some(self.path.as_path())
+        } else {
+            self.path.parent().and_then(Path::parent)
+        };
+        valid(&self.resource)
+            && valid(&self.agent)
+            && self.resource == resource
+            && self.agent == format!("{node}.{resource}")
+            && base.is_some_and(|base| {
+                approved_root(base)
+                    && profile_path(base, &review.profile).as_os_str() == self.path.as_os_str()
+            })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub root: String,
+    pub profile: String,
+}
+
+impl Review {
+    pub fn is_valid(&self) -> bool {
+        valid(&self.root) && self.root.len() <= 24 && canonical_id(&self.profile)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootObservation {
+    id: String,
+    /// None means the approved root could not be inspected safely.
+    profiles: Option<Vec<ProfileObservation>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileObservation {
+    id: String,
+    display_name: Option<String>,
+    registered: Vec<String>,
+    can_register: bool,
+}
+
+fn canonical_id(name: &str) -> bool {
+    valid(name)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+}
+
+type Registration<'a> = (&'a str, &'a Path, Option<&'a str>);
+
+pub(crate) fn discover(
+    node: &str,
+    roots: &[Root],
+    registered: &[Registration<'_>],
+    resource_ids: &HashSet<&str>,
+    review: Option<&Review>,
+) -> Discovery {
+    let scans = roots
+        .iter()
+        .map(|root| scan(&root.path, true).ok())
+        .collect::<Vec<_>>();
+    let mut labels: BTreeMap<_, _> = registered
+        .iter()
+        .filter_map(|(id, _, name)| Some((id.to_string(), (*name)?.to_owned())))
+        .collect();
+    let mut draft = None;
+    let roots = roots
+        .iter()
+        .zip(&scans)
+        .filter(|(root, _)| review.is_none_or(|review| review.root == root.id))
+        .map(|(root, scan)| {
+            let profiles = scan.as_ref().and_then(|scan| {
+                let root_dir = scan.chain.last().unwrap();
+                if scans
+                    .iter()
+                    .filter_map(Option::as_ref)
+                    .filter(|other| same_inode(&other.chain.last().unwrap().stat, &root_dir.stat))
+                    .count()
+                    != 1
+                {
+                    return None;
+                }
+                let profiles = scan
+                    .profiles
+                    .iter()
+                    .map(|(id, entry)| {
+                        let path = profile_path(&root.path, id);
+                        let path = path.to_str().expect("validated path");
+                        let display_name = review
+                            .is_none()
+                            .then(|| entry.dir.as_ref().unwrap_or(root_dir).label())
+                            .flatten();
+                        let registered = registered
+                            .iter()
+                            .filter(|(_, existing, _)| existing.as_os_str() == path)
+                            .map(|(id, _, _)| id.to_string())
+                            .collect::<Vec<_>>();
+                        let resource = format!("{}.{}", root.id, id);
+                        let agent = format!("{node}.{resource}");
+                        let can_register = registered.is_empty()
+                            && valid(&resource)
+                            && valid(&agent)
+                            && resource_ids.len() < MAX_PROFILES
+                            && !resource_ids.contains(resource.as_str());
+                        ProfileObservation {
+                            id: id.clone(),
+                            display_name,
+                            registered,
+                            can_register,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                scan.recheck_discovery(&root.path).ok()?;
+                for profile in &profiles {
+                    if let Some(name) = &profile.display_name {
+                        for id in &profile.registered {
+                            labels.entry(id.clone()).or_insert_with(|| name.clone());
+                        }
+                    }
+                    if profile.can_register
+                        && review.is_some_and(|r| r.root == root.id && r.profile == profile.id)
+                    {
+                        let resource = format!("{}.{}", root.id, profile.id);
+                        let path = profile_path(&root.path, &profile.id);
+                        draft = Some(Draft {
+                            agent: format!("{node}.{resource}"),
+                            path,
+                            resource,
+                        });
+                    }
+                }
+                Some(profiles)
+            });
+            RootObservation {
+                id: root.id.clone(),
+                profiles,
+            }
+        })
+        .collect();
+    Discovery {
+        node: node.into(),
+        roots: if review.is_some() { Vec::new() } else { roots },
+        labels: if review.is_some() {
+            BTreeMap::new()
+        } else {
+            labels
+        },
+        draft,
+    }
+}
+
+impl Discovery {
+    pub fn validate(&self, node: &str, review: Option<&Review>) -> bool {
+        self.node == node
+            && if let Some(review) = review {
+                self.roots.is_empty()
+                    && self.labels.is_empty()
+                    && self
+                        .draft
+                        .as_ref()
+                        .is_none_or(|draft| draft.valid(node, review))
+            } else {
+                self.draft.is_none()
+            }
+            && self.roots.len() <= MAX_ROOTS
+            && self.labels.len() <= MAX_PROFILES
+            && self
+                .labels
+                .iter()
+                .all(|(id, name)| valid(id) && valid_label(name))
+            && self.roots.iter().all(|root| {
+                valid(&root.id)
+                    && root.id.len() <= 24
+                    && root.profiles.as_ref().is_none_or(|profiles| {
+                        profiles.len() <= MAX_PROFILES
+                            && profiles.iter().all(|p| {
+                                canonical_id(&p.id)
+                                    && p.display_name.as_deref().is_none_or(valid_label)
+                                    && p.registered.len() <= MAX_PROFILES
+                                    && p.registered.iter().all(|id| valid(id))
+                            })
+                    })
+            })
+    }
 }
 
 #[cfg(test)]

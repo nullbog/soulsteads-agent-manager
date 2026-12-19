@@ -72,6 +72,8 @@
   const absentBindings = new Set();
   const sources = { fleet: "agent inventory", apps: "application bindings", history: "activity receipts" };
   const loading = new Set();
+  let discovery = null;
+  let setupDefaults = null;
   let routeIndex = 0;
   let nextRoute = 0;
   const cap = (x) => x.charAt(0).toUpperCase() + x.slice(1);
@@ -179,6 +181,10 @@
     routeMemory.clear();
     absentBindings.clear();
     loading.clear();
+    discovery = null;
+    setupDefaults = null;
+    $("discoveryResults").replaceChildren();
+    $("hermesDiscovery").hidden = true;
     $("confirm").close();
     $("workspace").close();
     $("frame").replaceChildren();
@@ -232,6 +238,8 @@
     const endpoints = Object.keys(sources);
     for (const name of endpoints) loading.add(name);
     lock(true);
+    if (tab === "Hermes" && discovery?.node) startDiscovery(discovery.node);
+    else discovery = null;
     $("time").textContent = "Updating inventory…";
     if (!$("shell").hidden) render(tab === "Activity");
     const refreshSource = async (name) => {
@@ -574,12 +582,14 @@
     $("finding").focus();
   }
   function resource({ m, r, agentId }) {
+    const label = hermesLabel(m, r);
     const row = box(
       "card",
       box("row", el("h3", r.id), badge(names[r.kind])),
       el("small", [m.id, ...r.agents].join(" · ")),
       box("row", ...observations(r)),
     );
+    if (label && label !== r.id) row.prepend(el("strong", label, "profile-label"));
     if (agentId && !r.agents.length)
       row.append(el("small", "Grouped by its own resource ID"));
     if (r.unit) row.append(el("code", r.unit));
@@ -615,6 +625,181 @@
       controls.append(inspectMachineButton(m.id, r.id));
     row.append(controls);
     return row;
+  }
+  function hermesLabel(m, r) {
+    return r.kind === "hermes" && discovery?.node === m.id
+      ? discovery.data?.labels[r.id] : undefined;
+  }
+  function manualHermes(node) {
+    navigate("Setup", () => { setupDefaults = { node, kind: "hermes" }; });
+    focusContent();
+  }
+  async function checkHermesHelper(node) {
+    const current = session;
+    try {
+      const data = await api(`hermes/${encodeURIComponent(node)}`);
+      return current === session && data.node === node && Array.isArray(data.roots);
+    } catch (error) {
+      if (current === session && error.message === "401") logout("Access key not accepted.");
+      return false;
+    }
+  }
+  function startDiscovery(node) {
+    const request = { node };
+    discovery = request;
+    renderDiscovery(node);
+    api(`hermes/${encodeURIComponent(node)}`).then((data) => {
+      if (discovery === request) request.data = data;
+    }).catch((error) => {
+      if (discovery !== request) return;
+      if (error.message === "401") logout("Access key not accepted.");
+      else request.unavailable = true;
+    }).finally(() => {
+      if (discovery === request && tab === "Hermes" && $("machine").value === node) {
+        renderDiscovery(node);
+        render();
+      }
+    });
+  }
+  function renderDiscovery(node) {
+    const panel = $("discoveryResults");
+    panel.replaceChildren();
+    if (!node) {
+      panel.append(text("Select a machine to discover profiles in its approved Hermes roots."));
+      return;
+    }
+    const machine = fleet.find((m) => m.id === node);
+    if (machine) panel.append(text(`${machine.transport === "ssh" ? "SSH machine" : "Local machine"} · ${node}`));
+    const { data, unavailable } = discovery || {};
+    if (!data) {
+      const message = unavailable
+        ? "Discovery unavailable. Check the machine connection and helper version, or add a profile manually."
+        : "Checking approved Hermes roots…";
+      const status = text(message);
+      status.setAttribute("role", "status");
+      panel.append(status);
+      return;
+    }
+    if (!data.roots.length) {
+      panel.append(text("This machine has no approved discovery roots. You can still add a profile manually."));
+      const remedy = el("details");
+      remedy.append(el("summary", "Enable discovery on this machine"),
+        text("Ask the owner of this machine to append an approved Hermes parent root to its existing helper policy. For SSH, make the change on the remote machine and use a helper version that supports Hermes discovery."),
+        el("pre", '[[hermes_root]]\nid = "user"\npath = "/absolute/approved/hermes-parent"'),
+        text(`Run soulsteads-agent-manager check-policy ${node} with that policy path, then refresh here.`));
+      panel.append(remedy);
+      return;
+    }
+    const root = el("select");
+    root.id = "hermesRoot";
+    root.setAttribute("aria-label", "Approved root");
+    for (const entry of data.roots) root.add(new Option(entry.id, entry.id));
+    const query = el("input");
+    query.type = "search";
+    query.placeholder = "Search profile name or ID";
+    query.setAttribute("aria-label", "Search Hermes profiles");
+    const results = el("div");
+    const review = el("div");
+    review.className = "hermes-review";
+    const fill = () => {
+      results.replaceChildren();
+      review.replaceChildren();
+      const profiles = data.roots.find((entry) => entry.id === root.value)?.profiles;
+      if (!profiles) {
+        results.append(text("This root could not be inspected safely. Previously registered profiles remain separate."));
+        return;
+      }
+      const term = query.value.trim().toLowerCase();
+      const options = profiles.filter((p) => [p.display_name, p.id, ...p.registered].some((value) =>
+        value?.toLowerCase().includes(term)));
+      if (!options.length) {
+        results.append(text(term ? "No matching profiles." : "No eligible profiles found in this root."));
+        return;
+      }
+      const profile = el("select");
+      profile.setAttribute("aria-label", "Discovered profile");
+      profile.add(new Option("Choose a profile", ""));
+      for (const p of options) {
+        const name = p.display_name && p.display_name !== p.id ? `${p.display_name} (${p.id})` : p.id;
+        const status = p.registered.length ? "Registered" : "Discovered";
+        profile.add(new Option(`${name} · ${status}`, p.id));
+      }
+      profile.onchange = () => {
+        review.replaceChildren();
+        const entry = options.find((p) => p.id === profile.value);
+        if (!entry) return;
+        review.append(el("h3", entry.display_name || entry.id), text(`${node} / ${root.value} / ${entry.id}`));
+        if (entry.registered.length) {
+          review.append(text(`Current policy resources: ${entry.registered.join(", ")}.`));
+        } else if (entry.can_register) {
+          const details = el("details");
+          const preview = el("div");
+          details.append(el("summary", "Review policy addition"),
+            text("On the selected machine, make a private staging copy of the existing helper policy and append this resource to the copy. Keep its existing machine ID, resources and bindings."),
+            preview,
+            text(`Run soulsteads-agent-manager check-policy ${node} with the staged policy path. Once it passes, wait for pending actions, preserve a backup, and install the checked policy at the existing path. Then refresh and confirm the profile is registered.`));
+          const selection = [node, root.value, entry.id].map(encodeURIComponent).join("/");
+          let generation = 0;
+          async function refreshPreview() {
+            const opened = ++generation;
+            preview.replaceChildren();
+            if (!details.open) return;
+            const isCurrent = () => opened === generation && details.open &&
+              details.isConnected && tab === "Hermes" && $("machine").value === node;
+            preview.append(text("Checking the current registration…"));
+            try {
+              const draft = (await api(`hermes/${selection}`)).draft;
+              if (!isCurrent()) return;
+              if (!draft) {
+                preview.replaceChildren(text("This profile no longer has an available addition. Refresh the selected machine."));
+                return;
+              }
+              const snippet = el("textarea");
+              snippet.value = [
+                "[[resource]]",
+                `id = ${JSON.stringify(draft.resource)}`,
+                'kind = "hermes"',
+                `path = ${JSON.stringify(draft.path)}`,
+                `agents = [${JSON.stringify(draft.agent)}]`,
+              ].join("\n");
+              snippet.readOnly = true;
+              snippet.rows = 6;
+              snippet.setAttribute("aria-label", "Policy addition");
+              preview.replaceChildren(snippet);
+            } catch (error) {
+              if (!isCurrent()) return;
+              if (error.message === "401") logout("Access key not accepted.");
+              else preview.replaceChildren(text("The policy addition is unavailable. Refresh or use manual setup."));
+            }
+          }
+          new MutationObserver(refreshPreview).observe(details, {
+            attributes: true,
+            attributeFilter: ["open"],
+          });
+          review.append(details);
+        } else {
+          review.append(text("Choose an unused resource ID in manual setup. An automatic policy addition is unavailable."));
+        }
+      };
+      results.append(text(`${options.length} ${options.length === 1 ? "profile" : "profiles"}`), profile);
+    };
+    root.onchange = fill;
+    query.oninput = fill;
+    panel.append(box("row hermes-filters", root, query), results, review);
+    fill();
+  }
+  function syncDiscovery(node) {
+    const panel = $("hermesDiscovery");
+    if (tab !== "Hermes") {
+      panel.hidden = true;
+      return;
+    }
+    const previous = panel.hidden;
+    panel.hidden = false;
+    if (!node) discovery = null;
+    if (node && discovery?.node !== node) startDiscovery(node);
+    else if (previous || panel.dataset.node !== node) renderDiscovery(node);
+    panel.dataset.node = node;
   }
   function inspectAgent(id) {
     navigate("Agents", () => { inspectedAgent = id; });
@@ -813,9 +998,11 @@
     $("group").disabled = !available.fleet;
     $("filters").hidden = tab === "Setup" || !!agentInspection || !!machineInspection;
     $("tools").hidden = tab === "Setup";
+    syncDiscovery(host);
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
-      setupGuide(out, names);
+      setupGuide(out, names, setupDefaults, checkHermesHelper);
+      setupDefaults = null;
       return;
     }
     function grid(cards, empty) {
@@ -846,7 +1033,7 @@
     const rows = all.filter(
       ({ m, r }) =>
         (!kind || kind === r.kind) &&
-        match(m.id, m.group, r.id, names[r.kind], r.kind, r.unit, ...r.agents),
+        match(m.id, m.group, r.id, hermesLabel(m, r), names[r.kind], r.kind, r.unit, ...r.agents),
     );
     if (tab === "Overview") {
       const selectedFinding = $("finding").value;
@@ -921,7 +1108,7 @@
         }
         const runtimeResources = m.resources.filter((r) => r.kind === runtime);
         const selected = runtimeResources.filter((r) =>
-          match(m.id, m.group, r.id, r.unit, ...r.agents),
+          match(m.id, m.group, r.id, hermesLabel(m, r), r.unit, ...r.agents),
         );
         if (!selected.length) {
           if (showEmptyMachines && !q) entries.push({ m, label: "empty" });
@@ -1141,6 +1328,7 @@
     event.preventDefault();
     focusContent("content");
   };
+  $("manualHermes").onclick = () => manualHermes($("machine").value);
   window.addEventListener("popstate", (event) => {
     if ($("confirm").open) cancelConfirmation();
     if ($("workspace").open) $("workspace").close();

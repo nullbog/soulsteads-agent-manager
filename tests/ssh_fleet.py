@@ -166,7 +166,7 @@ def fleet(url, token, remote_online):
     return local, remote
 
 
-def configure(root, manager, cli):
+def configure(root, manager, cli, old_manager=None):
     home = root / "synthetic-home"
     run("native Home create", [cli, "create", "synthetic-home", "--runtime", "codex",
                               "--no-skills", "--path", home])
@@ -214,6 +214,13 @@ ssh = '{ALIAS}'
     host_key = (root / "host.pub").read_text().split()[:2]
     client_key = (root / "client.pub").read_text().split()[:2]
     forced = shlex.join([str(manager), "node", str(root / "remote.toml")])
+    if old_manager:
+        legacy = shlex.join([str(old_manager), "node", str(root / "remote.toml")])
+        dispatch = root / "test-helper"
+        dispatch.write_text(f"#!/bin/sh\nif [ -f {shell(str(root / 'legacy'))} ]; then\n"
+                            f"    exec {legacy}\nfi\nexec {forced}\n")
+        dispatch.chmod(0o700)
+        forced = shell(str(dispatch))
     authorized = root / "home" / "authorized"
     authorized.write_text(
         f'from="{LOOPBACK}",restrict,command={quoted(forced)} {" ".join(client_key)}\n')
@@ -324,6 +331,28 @@ def exercise(root):
     verify_workers_stopped()
 
 
+def exercise_hermes(root):
+    require([name for _, name in socket.if_nameindex()] == ["lo"],
+            "expected isolated loopback-only network")
+    require(os.geteuid() != 0 and Path.home() == root / "home", "expected disposable non-root HOME")
+    old_manager = binary("OLD_MANAGER_BIN")
+    manager, cli, sshd = binary("MANAGER_BIN"), binary("SOULSTEADS_BIN"), tool("sshd")
+    port, token, correct_pin, wrong_pin = configure(root, manager, cli, old_manager)
+    wrong_pin()
+    shutil.copyfile(root / "known_hosts", root / "wrong_hosts")
+    correct_pin()
+    shutil.copyfile(root / "known_hosts", root / "right_hosts")
+    with ssh_server(sshd, root, port), manager_server(manager, root) as url:
+        output = subprocess.run(
+            [binary("HERMES_NODE_BIN"), Path(__file__).with_name("hermes_ssh.cjs"), root, url],
+            timeout=75, check=False,
+        )
+        require(output.returncode == 0, "Hermes browser verification failed")
+        require(not (root / "native-invocations").exists()
+                and api(url, token, "history") == [], "preview dispatched an action")
+    verify_workers_stopped()
+
+
 def run_isolated():
     require(sys.platform == "linux" and os.geteuid() != 0, "run as a regular Linux user")
     manager, cli, bwrap = binary("MANAGER_BIN"), binary("SOULSTEADS_BIN"), tool("bwrap")
@@ -344,6 +373,11 @@ def run_isolated():
                    XDG_CONFIG_HOME=SANDBOX / "config", XDG_CACHE_HOME=SANDBOX / "cache",
                    XDG_DATA_HOME=SANDBOX / "data", XDG_STATE_HOME=SANDBOX / "state",
                    MANAGER_BIN=manager, SOULSTEADS_BIN=cli, PYTHONNOUSERSITE="1", GIT_CONFIG_NOSYSTEM="1")
+        browser_mode = "HERMES_NODE_BIN" in os.environ
+        if browser_mode:
+            for name in ("CHROMIUM", "HERMES_NODE_BIN", "MANAGER_BROWSER", "NODE_PATH",
+                         "OLD_MANAGER_BIN", "PLAYWRIGHT_BROWSERS_PATH"):
+                env[name] = os.environ[name]
         # Mount the work area under namespace-owned /mnt: Home checks every
         # ancestor owner, and original host root mounts appear unmapped here.
         args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session",
@@ -354,13 +388,18 @@ def run_isolated():
                 "--chdir", SANDBOX, "--clearenv"]
         for key, value in env.items():
             args.extend(["--setenv", key, str(value)])
+        mode = "--hermes" if browser_mode else "--inside"
         result = subprocess.run([*args, sys.executable, "-I", Path(__file__).resolve(),
-                                 "--inside", SANDBOX], timeout=150, check=False)
+                                 mode, SANDBOX], timeout=150, check=False)
     require(not root.exists(), "temporary fixture files remain")
     require(result.returncode == 0, f"isolated test exited {result.returncode}; fixture removed")
-    print("PASS: pinned and forced SSH, local and remote inventories and disconnect, native offline Home "
-          "check, exact Activity across restart, duplicate rejection; workers stopped, "
-          "listeners closed, fixture removed")
+    if browser_mode:
+        print("PASS: selected-machine Hermes discovery and owner registration through restricted SSH; "
+              "workers stopped, listeners closed, fixture removed")
+    else:
+        print("PASS: pinned and forced SSH, local and remote inventories and disconnect, native offline Home "
+              "check, exact Activity across restart, duplicate rejection; workers stopped, "
+              "listeners closed, fixture removed")
 
 
 def interrupted(_signal, _frame):
@@ -373,6 +412,8 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--inside":
             exercise(Path(sys.argv[2]))
+        elif len(sys.argv) == 3 and sys.argv[1] == "--hermes":
+            exercise_hermes(Path(sys.argv[2]))
         else:
             require(len(sys.argv) == 1, "see module docstring for usage")
             run_isolated()

@@ -45,6 +45,8 @@ enum Command {
     },
     /// Read a single request on stdin, using only local grants.
     Node { config: PathBuf },
+    /// Validate an existing machine policy without starting or controlling a service.
+    CheckPolicy { node: String, config: PathBuf },
     /// Check the console configuration and local policies offline, without contacting SSH nodes.
     #[command(alias = "check-fleet")]
     CheckInventory {
@@ -80,6 +82,13 @@ async fn main() -> Result<()> {
             cli,
         } => recovery::restore(&archive, &home, &sha256, &cli)?,
         Command::CheckInventory { root, port } => web::check_fleet(root, port)?,
+        Command::CheckPolicy { node, config } => {
+            let ids = node::policy_ids(&config, &node)?;
+            println!(
+                "Policy valid for {node}. Registered resources: {}.",
+                ids.len()
+            );
+        }
         Command::Serve { root, port } => web::serve(root, port).await?,
         Command::Node { config } => {
             let mut bytes = Vec::new();
@@ -87,8 +96,12 @@ async fn main() -> Result<()> {
             ensure!(bytes.len() <= 4096, "request too large");
             let request =
                 serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid request"))?;
-            let response = node::dispatch(&config, request).await?;
-            println!("{}", serde_json::to_string(&response)?);
+            let json = if let node::Request::DiscoverHermes { node, review } = request {
+                serde_json::to_string(&node::discover_hermes(&config, &node, review.as_ref())?)?
+            } else {
+                serde_json::to_string(&node::dispatch(&config, request).await?)?
+            };
+            println!("{json}");
         }
     }
     Ok(())
