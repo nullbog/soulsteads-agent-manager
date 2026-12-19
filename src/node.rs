@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub fn valid(s: &str) -> bool {
@@ -110,8 +111,17 @@ use std::process::Stdio;
 use tokio::{
     net::TcpStream,
     process::Command,
+    task::JoinSet,
     time::{Duration, timeout},
 };
+
+pub(crate) const MAX_INVENTORY_RESOURCES: usize = 128;
+const INVENTORY_CONCURRENCY: usize = 16;
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(3);
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const INVENTORY_PROBE_BUDGET: Duration = OBSERVE_TIMEOUT
+    .saturating_add(PORT_PROBE_TIMEOUT)
+    .saturating_mul(MAX_INVENTORY_RESOURCES.div_ceil(INVENTORY_CONCURRENCY) as u32);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -149,7 +159,7 @@ fn systemctl() -> Command {
 }
 async fn observe(unit: &str) -> Option<Service> {
     let out = timeout(
-        Duration::from_secs(3),
+        OBSERVE_TIMEOUT,
         systemctl()
             .args([
                 "show",
@@ -210,7 +220,7 @@ impl Resource {
         let listening = if let Some(port) = self.port {
             Some(matches!(
                 timeout(
-                    Duration::from_millis(500),
+                    PORT_PROBE_TIMEOUT,
                     TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
                 )
                 .await,
@@ -314,7 +324,9 @@ impl Resource {
 
 fn validate(policy: &Policy, node: &str) -> Result<()> {
     ensure!(
-        valid(node) && policy.id == node && (1..=128).contains(&policy.resource.len()),
+        valid(node)
+            && policy.id == node
+            && (1..=MAX_INVENTORY_RESOURCES).contains(&policy.resource.len()),
         "invalid node"
     );
     let mut ids = HashSet::new();
@@ -352,6 +364,32 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
     }
     Ok(())
 }
+
+async fn inventory_probes<T, F>(probes: impl IntoIterator<Item = F>) -> Result<Vec<T>>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut probes = probes.into_iter().enumerate().fuse();
+    let mut running = JoinSet::new();
+    let mut items = Vec::new();
+    loop {
+        while running.len() < INVENTORY_CONCURRENCY {
+            let Some((index, probe)) = probes.next() else {
+                break;
+            };
+            items.push(None);
+            running.spawn(async move { (index, probe.await) });
+        }
+        let Some(done) = running.join_next().await else {
+            break;
+        };
+        let (index, item) = done?;
+        items[index] = Some(item);
+    }
+    Ok(items.into_iter().map(Option::unwrap).collect())
+}
+
 pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
     let mut handle = fs::File::open(file)?;
     if matches!(request, Request::Act { .. }) {
@@ -369,9 +407,12 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
     let mut outcome = None;
     match request {
         Request::Inventory { .. } => {
-            for r in &policy.resource {
-                resources.push(r.inspect(&text).await);
-            }
+            let text: Arc<str> = text.into();
+            resources = inventory_probes(policy.resource.into_iter().map(|resource| {
+                let text = text.clone();
+                async move { resource.inspect(&text).await }
+            }))
+            .await?;
         }
         Request::Act {
             id,
@@ -402,4 +443,50 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
         resources,
         outcome,
     })
+}
+
+#[tokio::test]
+async fn inventory_probes_refill_within_the_limit_and_preserve_input_order() {
+    use std::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
+    use tokio::sync::oneshot;
+
+    const LIMIT: usize = 16;
+    let scheduled = Cell::new(0);
+    let (last_finished, release_first) = oneshot::channel();
+    let (mut last_finished, mut release_first) = (Some(last_finished), Some(release_first));
+    let mut inventory = pin!(inventory_probes((0..=LIMIT).map(|index| {
+        scheduled.set(scheduled.get() + 1);
+        let wait = if index == 0 {
+            release_first.take()
+        } else {
+            None
+        };
+        let release = if index == LIMIT {
+            last_finished.take()
+        } else {
+            None
+        };
+        async move {
+            // The queued probe must complete before the first probe can finish.
+            if let Some(wait) = wait {
+                wait.await.unwrap();
+            }
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            }
+            index
+        }
+    })));
+
+    poll_fn(|cx| {
+        assert!(inventory.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(scheduled.get(), LIMIT);
+    let items = timeout(Duration::from_secs(2), inventory)
+        .await
+        .expect("a queued probe should not wait for the first probe")
+        .unwrap();
+    assert_eq!(items, (0..=LIMIT).collect::<Vec<_>>());
 }
