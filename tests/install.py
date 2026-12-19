@@ -23,6 +23,17 @@ import os, pathlib, plistlib, shlex, subprocess, sys
 home = pathlib.Path.home()
 args = sys.argv[1:]
 job = home / 'pid'
+failure = os.environ.get('INSTALL_TEST_PROBE_FAILURE')
+
+def report_pid(prefix=''):
+    pid = job.read_text()
+    print(prefix + pid)
+    phase = 'final' if (home / 'final-probe').exists() else 'initial'
+    if failure == phase + ':pid':
+        with (home / 'failed-probes').open('a') as log:
+            print(phase + ':pid', pid, file=log)
+        sys.exit(18)
+
 if args[0] == '--user':
     with (home / 'systemctl-calls').open('a') as log:
         print(' '.join(args), file=log)
@@ -38,7 +49,7 @@ if args[0] == '--user':
         elif args == ['show', '--all', '-p', 'DropInPaths', unit.name]:
             print('DropInPaths=')
         elif 'MainPID' in args:
-            print(job.read_text())
+            report_pid()
         else:
             sys.exit(1)
         sys.exit()
@@ -52,29 +63,38 @@ else:
             sys.exit()
         if not job.exists():
             sys.exit(1)
-        print('pid = ' + job.read_text())
+        report_pid('pid = ')
         sys.exit()
     assert args[0] == 'bootstrap'
     data = plistlib.loads(pathlib.Path(args[2]).read_bytes())
     assert data['RunAtLoad'] and data['Label'] == 'com.soulsteads.agent-manager'
     cmd = data['ProgramArguments']
+if failure:
+    job.write_text('12345')  # Synthetic PID; no child or supervisor job to clean up.
+    sys.exit()
 with open(os.devnull, 'wb') as null:
     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=null, stderr=null, start_new_session=True)
 job.write_text(str(child.pid))
 '''
 
 
+def install_environment(home, platform):
+    env = dict(os.environ, HOME=str(home), PATH=f'{home}:/usr/bin:/bin:/usr/sbin:/sbin')
+    env.pop('XDG_CONFIG_HOME', None)
+    env.pop('INSTALL_TEST_PROBE_FAILURE', None)
+    for command in ('uname', 'launchctl', 'systemctl'):
+        file = home / command
+        file.write_text(f'#!/bin/sh\necho {platform}\n' if command == 'uname'
+                        else f'#!{sys.executable}\n' + SUPERVISOR)
+        file.chmod(0o700)
+    return env
+
+
 def test_install(platform):
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp).resolve()
         state = home / '.soulsteads-agent-manager'
-        env = dict(os.environ, HOME=str(home), PATH=f'{home}:/usr/bin:/bin:/usr/sbin:/sbin')
-        env.pop('XDG_CONFIG_HOME', None)
-        for command in ('uname', 'launchctl', 'systemctl'):
-            file = home / command
-            file.write_text(f'#!/bin/sh\necho {platform}\n' if command == 'uname'
-                            else f'#!{sys.executable}\n' + SUPERVISOR)
-            file.chmod(0o700)
+        env = install_environment(home, platform)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -124,6 +144,53 @@ def test_install(platform):
             if (home / 'pid').exists():
                 os.kill(int((home / 'pid').read_text()), signal.SIGTERM)
         print(f'PASS: {platform} service definition, live console, private state and repeat refusal')
+
+
+def test_startup_probe_failure(platform, failure):
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        env = install_environment(home, platform)
+        env['INSTALL_TEST_PROBE_FAILURE'] = failure
+        for command, script in {
+            'sleep': '''case "$1" in
+                4) : > "$HOME/final-probe" ;;
+                1) rm -f "$HOME/final-probe" ;;
+                *) exit 2 ;;
+            esac''',
+            'curl': '''for url do :; done
+            case "$url" in
+                http://127.0.0.1:*/api/fleet) probe=/api/fleet; code=401 ;;
+                http://127.0.0.1:*/) probe=/; code=200 ;;
+                *) exit 2 ;;
+            esac
+            phase=initial
+            [ ! -f "$HOME/final-probe" ] || phase=final
+            printf '%s' "$code"
+            if [ "$phase:$probe" = "$INSTALL_TEST_PROBE_FAILURE" ]; then
+                printf '%s %s\\n' "$phase:$probe" "$code" >> "$HOME/failed-probes"
+                exit 18
+            fi''',
+        }.items():
+            shim = home / command
+            shim.write_text('#!/bin/sh\n' + script + '\n')
+            shim.chmod(0o700)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = str(sock.getsockname()[1])
+        result = subprocess.run(['/bin/bash', ROOT / 'install.sh', '--port', port, '--binary', BINARY],
+                                env=env, cwd=home, capture_output=True, text=True, timeout=30)
+        expected = {'/': '200', '/api/fleet': '401', 'pid': '12345'}[failure.split(':', 1)[1]]
+        failed_probes = (home / 'failed-probes').read_text().splitlines()
+        assert failed_probes and set(failed_probes) == {f'{failure} {expected}'}, failed_probes
+        assert result.returncode != 0 and not result.stdout, (platform, failure, result)
+        state = home / f'.{NAME}'
+        service = (home / f'.config/systemd/user/{NAME}.service' if platform == 'Linux'
+                   else home / 'Library/LaunchAgents/com.soulsteads.agent-manager.plist')
+        assert f'Service not verified. Inspect {service} and {state}' in result.stderr, result.stderr
+        assert service.is_file() and (home / 'pid').read_text() == '12345'
+        for artifact in ('key', 'fleet.toml', 'node.toml', f'bin/{NAME}'):
+            assert (state / artifact).is_file(), artifact
+        print(f'PASS: {platform} rejects failed {failure} with matching stdout and keeps startup evidence')
 
 
 def linux_preflight(home):
@@ -283,3 +350,6 @@ if __name__ == '__main__':
     test_relative_checkout_ignores_cdpath()
     for os_name in ('Linux', 'Darwin'):
         test_install(os_name)
+        for phase in ('initial', 'final'):
+            for probe in ('/', '/api/fleet', 'pid'):
+                test_startup_probe_failure(os_name, f'{phase}:{probe}')

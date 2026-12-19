@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -367,6 +369,34 @@ pub(crate) fn validate_plan(text: &str, node: &str) -> Result<()> {
     validate(&policy, node)
 }
 
+fn parse_policy(text: &str, node: &str) -> Result<Policy> {
+    let policy: Policy =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid node policy"))?;
+    validate(&policy, node)?;
+    Ok(policy)
+}
+
+fn open_regular_file(path: &Path, name: &str) -> Result<fs::File> {
+    // A FIFO without a writer must not block before its type can be checked.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "{name} must be a regular file");
+    Ok(file)
+}
+
+pub(crate) fn read_regular_file(path: &Path, name: &str) -> Result<String> {
+    let mut text = String::new();
+    open_regular_file(path, name)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub(crate) fn policy_ids(file: &Path, node: &str) -> Result<HashSet<String>> {
+    let policy = parse_policy(&read_regular_file(file, "node policy")?, node)?;
+    Ok(policy.resource.into_iter().map(|r| r.id).collect())
+}
+
 fn validate(policy: &Policy, node: &str) -> Result<()> {
     ensure!(
         valid(node)
@@ -446,18 +476,16 @@ where
 }
 
 pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
-    let mut handle = fs::File::open(file)?;
+    let mut handle = open_regular_file(file, "node policy")?;
     if matches!(request, Request::Act { .. }) {
         handle.try_lock()?;
     }
     let mut text = String::new();
-    std::io::Read::read_to_string(&mut handle, &mut text)?;
-    let policy: Policy =
-        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid node policy"))?;
+    handle.read_to_string(&mut text)?;
     let node = match &request {
         Request::Inventory { node } | Request::Act { node, .. } => node.clone(),
     };
-    validate(&policy, &node)?;
+    let policy = parse_policy(&text, &node)?;
     let mut resources = Vec::new();
     let mut outcome = None;
     match request {
@@ -484,7 +512,7 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
             outcome = Some(
                 if revision != item.revision
                     || !item.actions.contains(&action)
-                    || fs::read_to_string(file)? != text
+                    || read_regular_file(file, "node policy")? != text
                 {
                     Outcome::Refused
                 } else {

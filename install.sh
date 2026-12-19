@@ -133,16 +133,22 @@ UNIT
 </dict></plist>
 PLIST
         launchctl bootstrap "$domain" "$file"
+        # With pipefail, a failed launchctl query stays failed even if awk finds a PID.
         job_pid() { launchctl print "$domain/$label" | awk '$1 == "pid" && $2 == "=" {print $3}'; }
     fi
     set +C
     url=http://127.0.0.1:$port
-    status() { curl -q --noproxy '*' -s --max-time 2 -o /dev/null -w '%{http_code}' "$url$1"; }
+    status_is() {
+        local actual
+        actual=$(curl -q --noproxy '*' -s --max-time 2 -o /dev/null -w '%{http_code}' "$url$1") &&
+            [[ $actual == "$2" ]]
+    }
     for ((i=0; i<15; i++)); do
-        pid=$(job_pid) || pid=''
-        if [[ $pid =~ ^[1-9][0-9]*$ && $(status /) == 200 && $(status /api/fleet) == 401 ]]; then
+        if pid=$(job_pid) && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+            status_is / 200 && status_is /api/fleet 401; then
             sleep 4
-            if [[ $(job_pid) == "$pid" && $(status /) == 200 && $(status /api/fleet) == 401 ]]; then
+            if final_pid=$(job_pid) && [[ $final_pid == "$pid" ]] &&
+                status_is / 200 && status_is /api/fleet 401; then
                 printf 'Open %s/\nSign in with the key stored in %s/key. Keep it private.\n' "$url" "$state"
                 printf 'Installed %s\nService: %s\n' "$exe" "$file"
                 exit 0

@@ -57,7 +57,7 @@ kind = "hermes"
 path = "/srv/agents/hermes/profiles/design"
 ```
 
-Refresh **Agents** to see the updated node policy; no restart is needed. Presence checks only the file marker, not session activity. See [node policies](operations.md#node-helper) for other products. To [add a machine](operations.md#additional-machines), edit `fleet.toml` and [restart Manager](#manage-the-service) once pending actions have finished.
+[Check the configuration](operations.md#check-changes-before-restarting), then refresh **Agents** to see the updated node policy; no restart is needed. Presence checks only the file marker, not session activity. See [node policies](operations.md#node-helper) for other products. To [add a machine](operations.md#additional-machines), edit `fleet.toml` and [restart Manager](#manage-the-service) once pending actions have finished.
 
 ## Manage the service
 

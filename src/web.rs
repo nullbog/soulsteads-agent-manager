@@ -1,5 +1,5 @@
 use crate::{node::Request as NodeRequest, transport::Fleet};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -9,9 +9,10 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
+use std::{fs, net::Ipv4Addr, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
+use url::{Position, Url};
 
 struct Manager {
     root: PathBuf,
@@ -73,7 +74,7 @@ async fn inventory(State(app): State<App>) -> Result<Json<Vec<Value>>, Code> {
     }
     Ok(Json(out))
 }
-pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
+fn configuration(root: PathBuf) -> Result<(PathBuf, String, Fleet)> {
     let root = root.canonicalize()?;
     ensure!(
         root.metadata()?.mode() & 0o077 == 0,
@@ -92,19 +93,67 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         "use 32 random bytes as hex"
     );
     let fleet = Fleet::load(&root)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let host = listener.local_addr()?.to_string();
+    Ok((root, key.to_owned(), fleet))
+}
+
+fn console_url(port: u16) -> Url {
+    Url::parse(&format!("http://{}:{port}", Ipv4Addr::LOCALHOST)).expect("valid loopback HTTP URL")
+}
+
+fn console_host(console: &Url) -> &str {
+    &console[Position::BeforeHost..Position::AfterPort]
+}
+
+fn check_origins(fleet: &Fleet, console: &Url) -> Result<()> {
+    let console_origin = console.origin();
     for integration in &fleet.app {
         ensure!(
-            integration.endpoint()?.origin().ascii_serialization() != format!("http://{host}"),
+            integration.endpoint()?.origin() != console_origin,
             "app needs a separate origin"
         );
     }
+    Ok(())
+}
+
+pub fn check_fleet(root: PathBuf, port: u16) -> Result<()> {
+    let (_, _, fleet) = configuration(root)?;
+    check_origins(&fleet, &console_url(port))?;
+    let mut local = 0;
+    let mut resources = 0;
+    for machine in &fleet.machine {
+        if let Some(file) = &machine.local {
+            let ids = crate::node::policy_ids(file, &machine.id)
+                .with_context(|| format!("check local policy for {}", machine.id))?;
+            for app in fleet.app.iter().filter(|app| app.node == machine.id) {
+                ensure!(
+                    ids.contains(&app.resource),
+                    "unknown resource for local app on {}",
+                    machine.id
+                );
+            }
+            local += 1;
+            resources += ids.len();
+        }
+    }
+    println!(
+        "Configuration valid. Local policies: {local}. Local resources: {resources}. App bindings: {}. SSH nodes not checked: {}.",
+        fleet.app.len(),
+        fleet.machine.len() - local
+    );
+    Ok(())
+}
+
+pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
+    let (root, key, fleet) = configuration(root)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let console = console_url(listener.local_addr()?.port());
+    check_origins(&fleet, &console)?;
+    let host = console_host(&console);
     let app = Arc::new(Manager {
         journal: std::sync::Mutex::new(crate::journal::Journal::open(&root)?),
         root,
         fleet,
-        host: host.clone(),
+        host: host.to_owned(),
         auth: format!("Bearer {key}"),
         readers: Semaphore::new(2),
     });
@@ -218,4 +267,16 @@ async fn act(
     })
     .await
     .map_err(storage_error)?
+}
+
+#[test]
+fn console_host_matches_browser_serialization() {
+    for (port, host, origin) in [
+        (80, "127.0.0.1", "http://127.0.0.1"),
+        (7810, "127.0.0.1:7810", "http://127.0.0.1:7810"),
+    ] {
+        let console = console_url(port);
+        assert_eq!(console_host(&console), host);
+        assert_eq!(console.origin().ascii_serialization(), origin);
+    }
 }

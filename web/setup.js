@@ -5,19 +5,23 @@ function setupGuide(out, products) {
     register: "Register a machine or component",
     create: "Create an Agent Home",
     import: "Migrate from Hermes",
+    openclaw: "Migrate from OpenClaw",
     backup: "Back up an Agent Home",
     restore: "Restore a backup",
     move: "Move or relocate an Agent Home",
   };
+  const registration = { new: "New machine", existing: "Existing machine" };
   const fields = {
+    scope: ["Machine registration", Object.keys(registration)],
     node: ["Machine ID", "east"],
     access: ["Connection", ["local", "ssh"]],
     policy: ["Node policy file", "/srv/manager/node.toml"],
     kind: ["Component", Object.keys(products)],
     id: ["Resource ID", "atlas"],
-    agent: ["Logical agent ID", "atlas"],
+    agent: ["Logical agent ID (optional)", ""],
     name: ["Home name", "atlas"],
     unit: ["User service (optional)", ""],
+    port: ["Loopback TCP port", ""],
     location: ["Profile, Home or file (optional)", ""],
     app: ["Native web URL (optional)", ""],
     runtime: [
@@ -25,6 +29,7 @@ function setupGuide(out, products) {
       ["codex", "pi", "claude", "opencode", "soulsteads"],
     ],
     source: ["Hermes parent home", "/srv/hermes"],
+    workspace: ["OpenClaw workspace directory", "/srv/openclaw/workspace"],
     profile: ["Profile name", "default"],
     home: ["Current Home directory", "/srv/agents/atlas"],
     dest: ["New Home directory", "/srv/agents/recovered"],
@@ -39,6 +44,7 @@ function setupGuide(out, products) {
   };
   const layout = {
     register: [
+      "scope",
       "node",
       "access",
       "policy",
@@ -47,10 +53,12 @@ function setupGuide(out, products) {
       "agent",
       "unit",
       "location",
+      "port",
       "app",
     ],
     create: ["name", "runtime", "dest", "cli"],
     import: ["source", "profile", "name", "runtime", "dest", "cli"],
+    openclaw: ["workspace", "name", "runtime", "dest", "cli"],
     backup: ["home", "archive", "cli"],
     restore: ["archive", "sha", "dest", "cli"],
     move: ["home", "archive", "dest", "cli", "transfer", "received", "sha"],
@@ -83,6 +91,16 @@ function setupGuide(out, products) {
     ),
     form,
   );
+  function registerFields() {
+    const { kind, scope } = form.elements;
+    for (const name of ["agent", "unit", "location", "app", "access"]) {
+      const field = form.elements[name];
+      const hide =
+        name === "access" ? scope.value === "existing" : kind.value === "manager";
+      field.disabled = hide;
+      field.parentElement.hidden = hide;
+    }
+  }
   function reset() {
     plan.replaceChildren();
     inputs.replaceChildren();
@@ -91,12 +109,22 @@ function setupGuide(out, products) {
         label = element("label", title),
         i = element(Array.isArray(initial) ? "select" : "input");
       i.name = f;
-      if (Array.isArray(initial))
-        for (const x of initial)
-          i.add(new Option(f === "kind" ? products[x] : x, x));
-      else i.value = initial;
+      if (Array.isArray(initial)) {
+        const labels = f === "kind" ? products : f === "scope" ? registration : {};
+        for (const x of initial) i.add(new Option(labels[x] ?? x, x));
+        if (f === "kind") i.value = "home";
+      } else i.value = initial;
+      if (f === "port") {
+        i.inputMode = "numeric";
+        i.placeholder = "1–65535";
+      }
       label.append(i);
       inputs.append(label);
+    }
+    if (task.value === "register") {
+      registerFields();
+      form.elements.kind.onchange = registerFields;
+      form.elements.scope.onchange = registerFields;
     }
   }
   task.onchange = reset;
@@ -108,12 +136,15 @@ function setupGuide(out, products) {
     const v = Object.fromEntries(new FormData(form)),
       mode = task.value;
     for (const [f, s] of Object.entries(v)) {
-      if (!s && ["unit", "app", "location", "transfer", "sha"].includes(f))
+      if (
+        !s &&
+        ["agent", "unit", "port", "app", "location", "transfer", "sha"].includes(f)
+      )
         continue;
       let valid = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(s);
       let guidance =
         "Use simple names, absolute paths without spaces, and canonical HTTPS or loopback URLs.";
-      // Match Agent Home's slug and Hermes import rules, not Manager IDs.
+      // Match the Agent Home CLI's names, not Manager IDs.
       if (f === "name") {
         valid =
           /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(s) &&
@@ -134,6 +165,7 @@ function setupGuide(out, products) {
           "home",
           "dest",
           "source",
+          "workspace",
           "archive",
           "cli",
           "location",
@@ -145,12 +177,18 @@ function setupGuide(out, products) {
           !s.split("/").some((part) => [".", ".."].includes(part));
       if (f === "unit")
         valid = /^[A-Za-z0-9][A-Za-z0-9@_.-]{0,198}\.service$/.test(s);
+      if (f === "port") {
+        valid = /^[1-9][0-9]{0,4}$/.test(s) && Number(s) <= 65535;
+        guidance =
+          "Enter a whole port number from 1 to 65535 without leading zeros.";
+      }
       if (f === "sha") valid = /^[a-f0-9]{64}$/.test(s);
       if (f === "app") {
         valid = false;
         try {
           const u = new URL(s);
           valid =
+            s.length <= 1024 &&
             u.href === s &&
             !u.username &&
             !u.password &&
@@ -170,35 +208,94 @@ function setupGuide(out, products) {
       if (code) plan.append(element("pre", code));
     };
     if (mode === "register") {
-      if (!v.location && !v.unit) {
-        plan.textContent = "Provide a local path or a user service.";
+      if (!v.location && !v.unit && !v.port) {
+        plan.textContent =
+          v.kind === "manager"
+            ? "Provide a loopback TCP port from 1 to 65535. Agent Manager only supports a port probe."
+            : "Provide a local path, user service or loopback TCP port.";
         return;
       }
+      const existing = v.scope === "existing";
+      const resource =
+        `[[resource]]\nid = "${v.id}"\nkind = "${v.kind}"` +
+        (v.agent ? `\nagents = ["${v.agent}"]` : "") +
+        (v.location ? `\npath = "${v.location}"` : "") +
+        (v.unit ? `\nunit = "${v.unit}"` : "") +
+        (v.port ? `\nport = ${v.port}` : "");
+      const app = v.app
+        ? `[[app]]\nnode = "${v.node}"\nresource = "${v.id}"\nname = "${products[v.kind]}"\nurl = ${JSON.stringify(v.app)}\nembed = ${v.kind === "messaging" && new URL(v.app).pathname === "/chat"}`
+        : "";
       step(
-        "1 · On the machine",
-        "Install the product and helper first. Start with observation only. Use the ID line once at the top of " +
-          v.policy +
-          ". For shared services list all linked agent IDs.",
-        `id = "${v.node}"\n\n[[resource]]\nid = "${v.id}"\nkind = "${v.kind}"\nagents = ["${v.agent}"]` +
-          (v.location ? `\npath = "${v.location}"` : "") +
-          (v.unit ? `\nunit = "${v.unit}"` : ""),
-      );
-      step(
-        "2 · In fleet.toml",
-        "Register the machine only once. For SSH set up a restricted key and a pinned host entry in ssh_config first. Keep each app on its own origin.",
-        `[[machine]]\nid = "${v.node}"\n${v.access} = "${v.access === "ssh" ? v.node : v.policy}"` +
-          (v.app
-            ? `\n\n[[app]]\nnode = "${v.node}"\nresource = "${v.id}"\nname = "${products[v.kind]}"\nurl = ${JSON.stringify(v.app)}\nembed = ${v.kind === "messaging" && new URL(v.app).pathname === "/chat"}`
+        "1 · Review the node policy",
+        "Wait for pending actions to finish before editing policy or restarting Manager. " +
+          (existing
+            ? `On ${v.node}, confirm ${v.policy} is the policy already used by the fleet entry or SSH helper. Keep its existing top-level id and resources. Confirm the machine ID matches, then append only this resource. Choose an unused resource ID and do not add a second entry for the same service.`
+            : `Install the product and helper first. For a new machine, create the private policy at ${v.policy} with this top-level id and resource. Do not overwrite an existing policy.`) +
+          (v.unit ? " For a shared service, list all linked agent IDs in one entry." : "") +
+          (v.kind === "openclaw" && v.location
+            ? " For OpenClaw observation, use the state directory containing openclaw.json, not the workspace used for migration."
             : ""),
+        existing ? resource : `id = "${v.node}"\n\n${resource}`,
       );
+      if (existing) {
+        step(
+          "2 · Keep the existing fleet machine",
+          app
+            ? "Review and add only this app binding to the active fleet.toml. Keep the existing machine entry, avoid duplicate app bindings, and use a separate app origin."
+            : "Leave fleet.toml unchanged. Do not add another machine entry.",
+          app,
+        );
+      } else {
+        step(
+          "2 · In fleet.toml",
+          "Append this machine to the active fleet.toml only if its ID is not already registered." +
+            (v.access === "ssh" ? " Set up a restricted key and a pinned host entry in ssh_config first." : "") +
+            (app ? " Keep each app on its own origin." : ""),
+          `[[machine]]\nid = "${v.node}"\n${v.access} = "${v.access === "ssh" ? v.node : v.policy}"` +
+            (app ? `\n\n${app}` : ""),
+        );
+      }
       step(
         "3 · Confirm",
-        "Restart Manager, sign in and check Machines. Confirm the exact machine, service and native application before granting control.",
+        (existing && !app
+          ? "Refresh inventory in Manager; no restart is needed for a node policy edit alone."
+          : "After pending actions finish, restart only Manager to load fleet.toml, then sign in.") +
+          " Check the exact machine and resource in Machines." +
+          (app ? " Check the separate application in Applications." : "") +
+          (v.port ? " A TCP connection checks only IPv4 loopback reachability, not readiness." : "") +
+          " This plan grants no native check or service control.",
       );
       return;
     }
     const verify = `${v.cli} verify --no-credential-check --format text ${v.dest}`;
     const privateShell = "umask 077\n";
+    if (mode === "openclaw") {
+      if (
+        v.dest === v.workspace ||
+        v.dest.startsWith(v.workspace + "/") ||
+        v.workspace.startsWith(v.dest + "/")
+      ) {
+        plan.textContent = "Choose a new Home directory separate from the OpenClaw workspace.";
+        return;
+      }
+      const inspect = `${privateShell}${v.cli} import-openclaw ${v.name} --runtime ${v.runtime} --workspace ${v.workspace} --path ${v.dest}`;
+      step(
+        "1 · Inspect locally on the source machine",
+        "Use the workspace containing documents such as AGENTS.md and SOUL.md, not the OpenClaw state directory containing openclaw.json. Review the import report and check the selected documents for embedded secrets before proceeding.",
+        inspect,
+      );
+      step(
+        "2 · Apply locally to a new private Home",
+        "Proceed only after review. Keep the source intact and use an unused destination. This imports selected workspace documents, not memory, skills, credential stores, gateway settings, sessions or schedules. It does not launch a runtime or switch routing.",
+        inspect + " --apply",
+      );
+      step(
+        "3 · Verify offline before cutover",
+        "Read the native verification report and resolve warnings. An offline pass does not test runtime execution, model access or permissions. Review those separately before any launch or cutover.",
+        verify,
+      );
+      return;
+    }
     if (mode === "create" || mode === "import") {
       const cmd = `${privateShell}${v.cli} ${mode === "import" ? "import-hermes" : "create"} ${v.name} --runtime ${v.runtime} --path ${v.dest}`;
       if (mode === "import") {

@@ -1,4 +1,6 @@
-use crate::node::{INVENTORY_PROBE_BUDGET, MAX_INVENTORY_RESOURCES, Reply, Request, valid};
+use crate::node::{
+    INVENTORY_PROBE_BUDGET, MAX_INVENTORY_RESOURCES, Reply, Request, read_regular_file, valid,
+};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -42,7 +44,7 @@ pub struct Machine {
 }
 impl Fleet {
     pub fn load(root: &Path) -> Result<Self> {
-        let file = std::fs::read_to_string(root.join("fleet.toml"))?;
+        let file = read_regular_file(&root.join("fleet.toml"), "fleet.toml")?;
         let fleet: Self =
             toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid fleet.toml"))?;
         let mut seen = HashSet::new();

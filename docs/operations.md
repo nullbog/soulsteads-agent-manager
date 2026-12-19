@@ -4,7 +4,7 @@
 
 Optional fleet management for independent agent machines. Stopping Manager does not stop agents, own their sessions, change routing or replace their native tools.
 
-Use **Setup** for guided registration, new Homes, Hermes import, backup, recovery and moves. [Read the onboarding and recovery guide](recovery.md) before moving data. Setup generates local operator instructions; the browser cannot read or transfer your agent files.
+Use **Setup** for guided registration, new Homes, Hermes or OpenClaw import, backup, recovery and moves. [Read the onboarding and recovery guide](recovery.md) before moving data. Setup generates local operator instructions; the browser cannot read or transfer your agent files.
 
 ## Start the web console
 
@@ -36,10 +36,11 @@ url = "http://127.0.0.1:3420/chat"
 embed = true
 ```
 
-From the same shell, start the console:
+From the same shell, check the configuration and start the console only if the check succeeds:
 
 ```sh
-"$manager" serve manager-state --port 7810
+"$manager" check-fleet manager-state --port 7810 &&
+  "$manager" serve manager-state --port 7810
 ```
 
 Open the printed loopback URL and enter the key from the private file. Do not post it to chat. The key is held in page memory, not URL or browser storage. Reload or sign out to clear it. To revoke a key, stop Manager, replace the file and restart.
@@ -47,6 +48,19 @@ Open the printed loopback URL and enter the key from the private file. Do not po
 Do not expose the listener directly; for a remote browser use a private SSH tunnel with the same loopback port at both ends. Only trust apps you operate. Keep all settings and `activity.db` private; restart to load new settings.
 
 **Agents** groups matching agent IDs across machines. Set distinct IDs for unrelated agents. A Home, Hermes or OpenClaw entry without `agents` defaults to its own ID. **Services** includes supporting products. Search and filter observations, inspect a machine or run a granted action. Refresh before acting. A reporting machine can have failed services. The overview metrics describe the selected machine scope before text and product filters. **Activity** shows the latest 200 requests; the database retains older receipts. Requests use unique tickets, one pending request per node, no automatic retries. Unknown means the effect is unresolved, including interrupted operations on server restart. Inspect the target before retrying. Service checks and changes are not a substitute for application-level checks.
+
+### Check changes before restarting
+
+Run `check-fleet` on the console machine with the intended port. For the installer defaults:
+
+```sh
+state="$HOME/.soulsteads-agent-manager"
+"$state/bin/soulsteads-agent-manager" check-fleet "$state" --port 7810
+```
+
+This offline check reads the private directory and key, `fleet.toml`, and each local node policy. It checks machine IDs, resource grants, application origins and local app-to-resource references. Fix any errors before restarting. Unlike the running console, which can keep showing an app while a node is unavailable, this check requires every local policy and referenced resource to be defined.
+
+The command does not bind a port, create an activity database, run native checks or probe resources. It counts SSH nodes separately: **their policies, app targets, SSH settings and reachability are not checked**. Verify those machines with the [restricted inventory request](#additional-machines). A successful check does not establish service health.
 
 ### First fleet: Hermes across machines
 
@@ -65,6 +79,24 @@ These commands print a local TOML draft, not a registration. Protect the output:
 Register the local machine or [connect additional machines](#additional-machines). Open **Hermes fleet** to compare profiles and services by host. Only services with `kind = "hermes"` can link to profiles; `hermes-plan` uses this kind for Hermes gateways. A profile and unit on the same resource are linked directly. A separate Hermes unit must be on the same machine and explicitly list one of the profile's logical IDs in `agents`. If the profile has no `agents`, use its resource ID. Matching a service name or ID alone does not establish a link, even if **Agents** groups those resources together. Generic **Gateway** entries (`kind = "gateway"`) remain visible in **Services** and are not evidence that a Hermes process is serving a profile.
 
 An unlinked profile is not necessarily stopped. A running gateway is not evidence of an active session, provider availability or working message delivery. **Refresh** samples the registered resources. Rerun the planner locally and review changes when adding profiles.
+
+### OpenClaw and shared components
+
+In **Setup → Register a machine or component**, select **Existing machine** for an installer-created node. Use its machine ID (`local` by default) and the absolute path to its `node.toml`. Select **OpenClaw** and enter the state directory containing `openclaw.json`, not the workspace used for import. For example, after outstanding actions finish, append a reviewed resource like this to the existing policy:
+
+```toml
+[[resource]]
+id = "atlas-state"
+kind = "openclaw"
+path = "/srv/agents/atlas-state"
+agents = ["atlas"]
+```
+
+Keep the original machine ID and console probe. [Check the configuration](#check-changes-before-restarting) and refresh. In **OpenClaw fleet**, inspect the state root on its machine. Only a unit on that entry or a same-machine `openclaw` service explicitly assigned to one of its logical IDs counts as linked. A generic gateway, matching name or service on another machine does not. A missing marker differs from an offline machine, where status is unknown.
+
+To see an agent’s dependencies, assign the same logical ID to its Home, Messaging, Model Router, Workboard, Skillstore and gateway entries wherever they run. For shared services, list all affected IDs on one entry. In **Agents → Inspect agent**, Manager clears list filters and shows exact, case-sensitive ID matches across reporting machines. Use the existing app links or granted actions there. **Back to agents** returns to the unfiltered list. These groupings describe your registrations, not discovered routing or permission to control a service.
+
+Setup can also generate port-only observations. For the Manager itself, a port is the only supported observation. Adding an app changes `fleet.toml` and requires a Manager restart; a node policy edit alone needs only a refresh.
 
 ### Service status and control
 
@@ -180,6 +212,20 @@ python3 tests/install.py
 ```
 
 On Linux with Bubblewrap and private user namespaces available, run `cargo test --locked --test hermes_mounts -- --ignored` to verify mounted profiles and duplicate-directory refusal.
+
+For the optional Linux integration tests, set `MANAGER_BIN` and `SOULSTEADS_BIN` to the absolute paths of the built Manager and an Agent Home CLI supporting both importers. Use simple physical paths without spaces. Set `TMPDIR` to an owned, private (0700) scratch directory outside the checkout. For browser tests, install Playwright where Node can resolve it and set `CHROMIUM` to the absolute browser executable.
+
+```sh
+tests="$PWD/tests"
+(
+  cd "$TMPDIR" || exit 1
+  node --test "$tests/agents.cjs" "$tests/setup.cjs" &&
+    python3 "$tests/recovery.py" &&
+    python3 "$tests/ssh_fleet.py"
+)
+```
+
+These tests exercise agent inspection, registration, OpenClaw import, Hermes recovery and an SSH node. The SSH test needs Git, Bubblewrap with network and PID namespaces, and OpenSSH client and server tools runnable as a regular user. It generates disposable keys, checks the host pin and forced command, runs a native Home check, disconnects the SSH node and verifies Activity after Manager restarts. It uses loopback, not a second physical machine.
 
 For the read-only Chromium service test, set `HERMES_UNIT` and `SOULSTEADS_UNIT` to distinct running user services on the test host, plus `MANAGER_BIN` (absolute path), `CHROMIUM` and Playwright as below. Run `node tests/services.cjs`. It compares two snapshots with systemd, checks profile links, filters and offline states, and never submits service actions.
 

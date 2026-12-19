@@ -1,0 +1,181 @@
+use std::{
+    ffi::CString,
+    fs,
+    io::ErrorKind,
+    net::{Ipv4Addr, TcpListener},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn check(dir: &Path, port: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-agent-manager"));
+    cmd.arg("check-fleet").arg(dir);
+    if let Some(port) = port {
+        cmd.args(["--port", port]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().unwrap(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => break "exceeded its 2-second deadline".to_owned(),
+            Err(error) => break format!("could not poll child: {error}"),
+        }
+    };
+    let _ = child.kill();
+    child.wait().expect("reap check-fleet child");
+    panic!("check-fleet {failure}");
+}
+
+fn private_root() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("key"), "a".repeat(64)).unwrap();
+    fs::set_permissions(dir.join("key"), fs::Permissions::from_mode(0o600)).unwrap();
+    temp
+}
+
+fn fifo(path: &Path) {
+    let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: path is a valid NUL-terminated string for the duration of the call.
+    if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+        panic!("mkfifo: {}", std::io::Error::last_os_error());
+    }
+}
+
+#[test]
+fn check_fleet_rejects_a_local_policy_fifo_without_a_writer() {
+    let temp = private_root();
+    let dir = temp.path();
+    let policy = dir.join("node.toml");
+    fifo(&policy);
+    fs::write(
+        dir.join("fleet.toml"),
+        format!("[[machine]]\nid='east'\nlocal='{}'", policy.display()),
+    )
+    .unwrap();
+
+    let report = check(dir, None);
+    assert!(!report.status.success());
+    assert!(report.stdout.is_empty());
+    let error = String::from_utf8(report.stderr).unwrap();
+    assert!(error.contains("check local policy for east"), "{error}");
+    assert!(
+        error.contains("node policy must be a regular file"),
+        "{error}"
+    );
+}
+
+#[test]
+fn check_fleet_rejects_a_fleet_toml_fifo_without_a_writer() {
+    let temp = private_root();
+    let dir = temp.path();
+    fifo(&dir.join("fleet.toml"));
+
+    let report = check(dir, None);
+    assert!(!report.status.success());
+    assert!(report.stdout.is_empty());
+    let error = String::from_utf8(report.stderr).unwrap();
+    assert!(
+        error.contains("fleet.toml must be a regular file"),
+        "{error}"
+    );
+}
+
+#[test]
+fn check_fleet_is_offline_and_leaves_no_activity_state() {
+    let temp = private_root();
+    let dir = temp.path();
+    let policy = dir.join("node.toml");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let console_port = listener.local_addr().unwrap().port().to_string();
+    let app_port = if console_port == "3456" {
+        "3457"
+    } else {
+        "3456"
+    };
+    let config = format!(
+        "[[machine]]\nid='east'\nlocal='{}'\n[[machine]]\nid='west'\nssh='away'\n\
+         [[app]]\nname='Chat'\nnode='east'\nresource='web'\nurl='http://127.0.0.1:{app_port}/chat'",
+        policy.display()
+    );
+    fs::write(dir.join("fleet.toml"), &config).unwrap();
+    // Share the occupied port with the local resource to catch inventory probes too.
+    let node = format!("id='east'\n[[resource]]\nid='web'\nkind='messaging'\nport={console_port}");
+    fs::write(&policy, &node).unwrap();
+    let report = check(dir, Some(&console_port));
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+        "preflight connected to the occupied console port"
+    );
+    let out = String::from_utf8(report.stdout).unwrap();
+    assert_eq!(
+        out.trim(),
+        "Configuration valid. Local policies: 1. Local resources: 1. App bindings: 1. SSH nodes not checked: 1."
+    );
+    let reject = |port, reason: &str| {
+        let report = check(dir, Some(port));
+        assert!(!report.status.success(), "expected refusal: {reason}");
+        assert!(report.stdout.is_empty());
+        let error = String::from_utf8(report.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("private-marker"));
+        assert!(!error.contains(&"a".repeat(64)));
+    };
+    reject(app_port, "separate origin");
+    reject("0", "invalid value");
+    fs::write(&policy, node.replace("east", "private-marker")).unwrap();
+    reject("7810", "invalid node");
+    fs::write(&policy, node.replace("web", "private-marker")).unwrap();
+    reject("7810", "unknown resource for local app on east");
+    fs::write(&policy, format!("{node}\nprivate-marker = true")).unwrap();
+    reject("7810", "invalid node policy");
+    fs::write(&policy, node).unwrap();
+    fs::set_permissions(dir.join("key"), fs::Permissions::from_mode(0o640)).unwrap();
+    reject("7810", "private key file");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+}
+
+#[test]
+fn check_fleet_rejects_the_console_origin_at_the_http_default_port() {
+    let temp = private_root();
+    let dir = temp.path();
+    let config = "[[machine]]\nid='west'\nssh='away'\n\
+                  [[app]]\nname='Chat'\nnode='west'\nresource='web'\nurl='http://127.0.0.1/chat'";
+
+    for (app, port, allowed) in [
+        ("127.0.0.1", Some("80"), false),
+        ("127.0.0.1:3456", Some("80"), true),
+        ("127.0.0.1", Some("3456"), true),
+        ("127.0.0.1", None, true),
+        ("127.0.0.1:7810", None, false),
+    ] {
+        fs::write(dir.join("fleet.toml"), config.replace("127.0.0.1", app)).unwrap();
+        let report = check(dir, port);
+        let error = String::from_utf8(report.stderr).unwrap();
+        assert_eq!(
+            report.status.success(),
+            allowed,
+            "app={app}, port={port:?}: {error}"
+        );
+        if !allowed {
+            assert!(error.contains("app needs a separate origin"), "{error}");
+        }
+    }
+}

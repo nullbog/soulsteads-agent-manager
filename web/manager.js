@@ -15,6 +15,7 @@
   const tabs = [
     "Overview",
     "Hermes fleet",
+    "OpenClaw fleet",
     "Agents",
     "Machines",
     "Services",
@@ -22,12 +23,29 @@
     "Activity",
     "Setup",
   ];
+  const runtimeFleets = {
+    "Hermes fleet": {
+      kind: "hermes",
+      root: "profile",
+      roots: "Profiles",
+      setup: "Use hermes-plan on each machine to draft a local policy.",
+    },
+    "OpenClaw fleet": {
+      kind: "openclaw",
+      root: "state root",
+      roots: "State roots",
+      setup: 'Register kind="openclaw" entries in each node policy.',
+      note: "Path status checks for the openclaw.json marker, not configuration validity. TCP probes report connectivity, not application health.",
+      showEmptyMachines: true,
+    },
+  };
   let session = 0,
     key = "",
     fleet = [],
     apps = [],
     history = [],
     tab = "Overview",
+    inspectedAgent = null,
     busy = false,
     readAt = 0,
     intent = null;
@@ -64,6 +82,7 @@
     key = "";
     busy = false;
     intent = null;
+    inspectedAgent = null;
     readAt = 0;
     fleet = [];
     apps = [];
@@ -306,13 +325,15 @@
       );
     return chips;
   }
-  function resource({ m, r }) {
+  function resource({ m, r, agentId }) {
     const row = box(
       "card",
       box("row", el("h3", r.id), badge(names[r.kind])),
       el("small", [m.id, ...r.agents].join(" · ")),
       box("row", ...observations(r)),
     );
+    if (agentId && !r.agents.length)
+      row.append(el("small", "Grouped by its own resource ID"));
     if (r.unit) row.append(el("code", r.unit));
     if (r.service) {
       if (serviceState(r) === "Running")
@@ -345,30 +366,77 @@
     row.append(controls);
     return row;
   }
+  function inspectAgent(id) {
+    inspectedAgent = id;
+    for (const filter of ["machine", "product", "query", "serviceState"])
+      $(filter).value = "";
+    render();
+    $("agent-detail-title").focus();
+  }
+  function backToAgents() {
+    const id = inspectedAgent;
+    inspectedAgent = null;
+    render();
+    const opener = [...$("content").querySelectorAll("[data-agent-id]")].find(
+      (b) => b.dataset.agentId === id,
+    );
+    (opener || $("shell").querySelector('nav [aria-current="page"]')).focus();
+  }
+  function renderAgent(out, grid, id) {
+    const title = el("h2", `Agent: ${id}`);
+    title.id = "agent-detail-title";
+    title.tabIndex = -1;
+    out.append(
+      btn("Back to agents", backToAgents),
+      title,
+      text(
+        "Exact logical ID across all machines. Home, Hermes and OpenClaw entries without declared agent IDs use their own resource ID. Grouping does not establish live routing or application health.",
+      ),
+    );
+    if (!readAt) {
+      out.append(text("No current observations."));
+      return;
+    }
+    let found = false;
+    for (const m of fleet) {
+      if (!m.online) {
+        out.append(
+          box(
+            "warning",
+            el(
+              "strong",
+              `${m.id} · Inventory unavailable. Matching resources unknown.`,
+            ),
+          ),
+        );
+        continue;
+      }
+      const matches = m.resources.filter((r) => agentIds(r).includes(id));
+      if (!matches.length) continue;
+      found = true;
+      out.append(el("h2", m.id));
+      grid(matches.map((r) => resource({ m, r, agentId: id })));
+    }
+    if (!found) out.append(text("No matching resources reported for this ID."));
+  }
   function render() {
     if ($("shell").hidden) return;
+    const inspection = tab === "Agents" && inspectedAgent;
     const host = $("machine").value,
       kind = $("product").value,
       q = $("query").value.toLowerCase().trim();
-    const match = (...x) => x.join(" ").toLowerCase().includes(q);
-    const machines = fleet.filter((m) => !host || host === m.id);
-    const all = machines.flatMap((m) => m.resources.map((r) => ({ m, r })));
-    const rows = all.filter(
-      ({ m, r }) =>
-        (!kind || kind === r.kind) &&
-        match(m.id, m.group, r.id, names[r.kind], r.kind, r.unit, ...r.agents),
-    );
     const out = $("content");
     out.replaceChildren();
     $("title").textContent = tab;
-    $("scope").textContent = host || "All machines";
+    $("scope").textContent = inspection
+      ? "All machines"
+      : host || "All machines";
     for (const b of document.querySelectorAll("nav button"))
       b.setAttribute("aria-current", b.textContent === tab ? "page" : "false");
-    $("product").hidden = ["Machines", "Activity", "Hermes fleet"].includes(
-      tab,
-    );
+    $("product").hidden =
+      !!runtimeFleets[tab] || ["Machines", "Activity"].includes(tab);
     $("serviceState").hidden = tab !== "Services";
-    $("filters").hidden = tab === "Setup";
+    $("filters").hidden = tab === "Setup" || !!inspection;
     $("tools").hidden = tab === "Setup";
     if (tab === "Setup") {
       $("scope").textContent = "Operator guides";
@@ -378,10 +446,22 @@
     function grid(cards, empty) {
       out.append(cards.length ? box("grid", ...cards) : text(empty));
     }
+    if (inspection) {
+      renderAgent(out, grid, inspection);
+      return;
+    }
     if (!readAt) {
       out.append(text("No current observations."));
       return;
     }
+    const match = (...x) => x.join(" ").toLowerCase().includes(q);
+    const machines = fleet.filter((m) => !host || host === m.id);
+    const all = machines.flatMap((m) => m.resources.map((r) => ({ m, r })));
+    const rows = all.filter(
+      ({ m, r }) =>
+        (!kind || kind === r.kind) &&
+        match(m.id, m.group, r.id, names[r.kind], r.kind, r.unit, ...r.agents),
+    );
     if (tab === "Overview") {
       const groups = new Set(all.flatMap(({ r }) => agentIds(r)));
       const stats = [
@@ -418,12 +498,16 @@
         );
       out.append(el("h2", "Fleet inventory"));
       grid(rows.map(resource), "No matching resources reported.");
-    } else if (tab === "Hermes fleet") {
+    } else if (runtimeFleets[tab]) {
+      const { kind: runtime, root, roots, setup, note, showEmptyMachines } =
+        runtimeFleets[tab];
+      const product = names[runtime];
       out.append(
         text(
-          `Only Hermes services (kind="hermes") can link to profiles. A profile's own unit is linked directly. A separate Hermes unit on the same machine must explicitly list a profile agent ID (the profile's own ID if none are set). Generic Gateway services (kind="gateway") are listed separately in Services. A running Hermes gateway does not establish that an agent is responding.`,
+          `Only ${product} services (kind="${runtime}") can link to ${root}s. A ${root}'s own unit is linked directly. A separate ${product} unit on the same machine must explicitly list a ${root} agent ID (the ${root}'s own ID if none are set). Generic Gateway services (kind="gateway") are listed separately in Services. A running ${product} gateway does not establish that an agent is responding.`,
         ),
       );
+      if (note) out.append(text(note));
       let displayed = 0;
       for (const m of machines) {
         if (!m.online) {
@@ -432,33 +516,44 @@
               "warning",
               el(
                 "strong",
-                `${m.id} · Inventory unavailable. Profile and service states unknown.`,
+                `${m.id} · Inventory unavailable. ${cap(root)} and service states unknown.`,
               ),
             ),
           );
           continue;
         }
-        const entries = m.resources.filter((r) => r.kind === "hermes");
+        const entries = m.resources.filter((r) => r.kind === runtime);
         const units = entries.filter((r) => r.unit);
         const selected = entries.filter((r) =>
           match(m.id, m.group, r.id, r.unit, ...r.agents),
         );
-        if (!selected.length) continue;
+        if (!selected.length) {
+          if (showEmptyMachines && !q) {
+            out.append(
+              el("h2", m.id),
+              text(`No ${product} entries reported on this machine.`),
+            );
+            displayed++;
+          }
+          continue;
+        }
         displayed++;
         out.append(el("h2", m.id));
-        const profiles = selected.filter((r) => r.presence !== "unconfigured");
+        const stateRoots = selected.filter(
+          (r) => r.presence !== "unconfigured",
+        );
         const linked = new Set(selected.filter((r) => r.unit));
-        if (profiles.length) {
-          out.append(el("h3", "Profiles"));
+        if (stateRoots.length) {
+          out.append(el("h3", roots));
           grid(
-            profiles.map((r) => {
+            stateRoots.map((r) => {
               const ids = agentIds(r);
               const matches = units.filter(
                 (u) => u === r || u.agents.some((id) => ids.includes(id)),
               );
               const card = resource({ m, r });
               if (!matches.length)
-                card.append(badge("No linked Hermes service", "warn"));
+                card.append(badge(`No linked ${product} service`, "warn"));
               if (matches.length > 1)
                 card.append(
                   badge("Multiple service links · review ownership", "warn"),
@@ -467,14 +562,16 @@
                 linked.add(u);
                 if (u !== r)
                   card.append(
-                    text(`Linked Hermes service: ${u.id} · ${serviceState(u)}`),
+                    text(
+                      `Linked ${product} service: ${u.id} · ${serviceState(u)}`,
+                    ),
                   );
               }
               return card;
             }),
           );
         }
-        const separate = [...linked].filter((r) => !profiles.includes(r));
+        const separate = [...linked].filter((r) => !stateRoots.includes(r));
         if (separate.length) {
           out.append(el("h3", "User services"));
           grid(separate.map((r) => resource({ m, r })));
@@ -488,11 +585,7 @@
         }
       }
       if (!displayed)
-        out.append(
-          text(
-            "No matching Hermes entries reported. Use hermes-plan on each machine to draft a local policy.",
-          ),
-        );
+        out.append(text(`No matching ${product} entries reported. ${setup}`));
     } else if (tab === "Machines") {
       grid(
         machines
@@ -537,7 +630,10 @@
         }
       }
       for (const [id, items] of index) {
-        out.append(el("h2", id));
+        const inspect = btn("Inspect agent", () => inspectAgent(id));
+        inspect.setAttribute("aria-label", `Inspect agent ${id}`);
+        inspect.dataset.agentId = id;
+        out.append(box("row", el("h2", id), inspect));
         grid(items.map(resource));
       }
       if (!index.size)
@@ -655,6 +751,7 @@
       .append(
         btn(name, () => {
           tab = name;
+          inspectedAgent = null;
           render();
         }),
       );
