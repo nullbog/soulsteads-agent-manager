@@ -35,7 +35,7 @@ impl Journal {
  CREATE UNIQUE INDEX IF NOT EXISTS busy_node ON activity(node) WHERE outcome='pending';
  UPDATE activity SET outcome='unknown' WHERE outcome='pending';")?;
         db.execute_batch(backup::BACKUP_SCHEMA)?;
-        backup::ensure_supersession_column(&db)?;
+        backup::ensure_columns(&db)?;
         Ok(Self {
             db,
             _guard: guard,

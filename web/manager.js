@@ -116,11 +116,16 @@
     },
     onClose() {
       const opener = backupOpener;
+      const hasReceipt = Boolean(backupScope?.ticket);
       closeBackup();
-      updateRoute();
+      updateRoute(hasReceipt);
       render();
       if (opener?.isConnected) opener.focus();
       else focusContent();
+    },
+    onReceiptRoute(destination, ticket) {
+      backupScope = { ...backupScope, destination, ticket };
+      updateRoute();
     },
     onActivity() {
       navigate("Activity");
@@ -227,9 +232,10 @@
       storage: tab === "Storage" ? storageSelection || storage.scope() : null,
     });
   }
+  const backupTabs = ["Hermes", "Activity"];
   const backupRoute = ["node", "root", "profile", "destination", "ticket"];
   function requestedReceipt(params) {
-    if (tab !== "Activity") return null;
+    if (!backupTabs.includes(tab)) return null;
     const route = Object.fromEntries(backupRoute.map((name) => [name, params.get("backup_" + name) || ""]));
     const id = /^[a-z0-9][a-z0-9_.-]{0,63}$/i;
     return backupRoute.slice(0, -1).every((name) => id.test(route[name]))
@@ -283,7 +289,7 @@
     if (tab === "Activity" && outcomes.includes($("outcome").value))
       url.searchParams.set("outcome", $("outcome").value);
     const receipt = backupScope?.ticket ? backupScope : requestedBackup;
-    if (tab === "Activity" && receipt) {
+    if (backupTabs.includes(tab) && receipt) {
       for (const name of backupRoute) url.searchParams.set("backup_" + name, receipt[name]);
     }
     if (tab === "Containers" && requestedContainer) {
@@ -1801,6 +1807,8 @@
   }
   function render(preserveReading = false) {
     if ($("shell").hidden) return;
+    for (const b of document.querySelectorAll("nav button"))
+      b.setAttribute("aria-current", b.textContent === tab ? "page" : "false");
     if (!backupScope && requestedBackup) openBackup(requestedBackup, null, false);
     if (backupScope) {
       showBackupShell();
@@ -1845,8 +1853,6 @@
     $("scope").textContent = agentInspection ? "All machines"
       : machineInspection ? inspectedMachine.id
         : [group, host].filter(Boolean).join(" / ") || "All machines";
-    for (const b of document.querySelectorAll("nav button"))
-      b.setAttribute("aria-current", b.textContent === tab ? "page" : "false");
     $("product").hidden =
       !!runtimeViews[tab] || ["Machines", "Activity"].includes(tab);
     $("serviceState").hidden = tab !== "Services";
