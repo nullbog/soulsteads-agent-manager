@@ -161,7 +161,7 @@ window.ManagerSkillstoreBackup = (() => {
     }
   }
 
-  function create(container, { api, onClose, onActivity }) {
+  function create(container, { api, onClose, onActivity, onReceiptRoute }) {
     let active = null;
     let dialog = null;
     let ui = null;
@@ -450,7 +450,11 @@ window.ManagerSkillstoreBackup = (() => {
     const refused = "Manager refused this backup before creating a receipt. Preview the current selection again.";
 
     async function submit(view, preview, selected, newId) {
-      if (!preview.reapproval) view.ticket = newId;
+      if (!preview.reapproval) {
+        view.ticket = newId;
+        // Retain the exact intent before the initial POST can leave the tab.
+        onReceiptRoute(view.destination, view.ticket);
+      }
       const operation = preview.reapproval ? receiptRoute(view) + "/reapprove" : destinationRoute(view);
       const body = preview.reapproval
         ? { review: preview.id, attempt: newId, selected }
@@ -572,6 +576,7 @@ window.ManagerSkillstoreBackup = (() => {
         if (!current(view) || request !== view.request) return;
         if (!check && view.refusal && !view.awaitingAttempt && !view.receipt &&
             error.backupDisposition === "receipt-absent" && error.message === "404") {
+          onReceiptRoute(view.destination, null);
           open({ ...view, ticket: null, refused: true });
           return;
         }

@@ -1,10 +1,13 @@
 use super::Journal;
-use crate::skillstore_backup::{Candidate, ItemResult, Revision, Status, Target, valid_selection};
+use crate::{
+    skillstore_backup::{Candidate, ItemResult, Revision, Status, Target, valid_selection},
+    transport::valid_revision,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub(super) const BACKUP_SCHEMA: &str = "
@@ -48,7 +51,7 @@ UPDATE backup_item SET state='unconfirmed',
 UPDATE backup_attempt SET state='unconfirmed' WHERE state='pending';
 ";
 
-pub(super) fn ensure_supersession_column(db: &rusqlite::Connection) -> Result<()> {
+pub(super) fn ensure_columns(db: &rusqlite::Connection) -> Result<()> {
     let present = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('backup_item') WHERE name='superseded_by')",
         [],
@@ -57,6 +60,22 @@ pub(super) fn ensure_supersession_column(db: &rusqlite::Connection) -> Result<()
     if !present {
         db.execute("ALTER TABLE backup_item ADD COLUMN superseded_by TEXT", [])?;
     }
+    let present = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('backup_operation') WHERE name='namespace')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !present {
+        db.execute(
+            "ALTER TABLE backup_operation ADD COLUMN namespace TEXT CHECK (namespace IS NULL OR
+                (typeof(namespace)='text' AND length(namespace)=64 AND namespace NOT GLOB '*[^0-9a-f]*'))",
+            [],
+        )?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS backup_namespace ON backup_operation(namespace)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -76,6 +95,7 @@ pub(crate) struct Snapshot {
     pub(crate) readback_generation: i64,
     last_attempt: Uuid,
     superseded: HashMap<String, Uuid>,
+    namespace_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -200,38 +220,25 @@ impl Journal {
         let target = &claim.target;
         let revision = &claim.revision;
         let tx = self.db.unchecked_transaction()?;
-        let Some(replaced) = competing_items(&tx, claim, selected, false)? else {
+        let Some(updates) = competing_items(&tx, claim, selected, false)? else {
             return Ok(false);
         };
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO backup_operation
-                (ticket,time,node,root,profile,destination,transport,transport_kind,binding,source,scope)
-             SELECT ?,unixepoch(),?,?,?,?,?,?,?,?,?
+                (ticket,time,node,root,profile,destination,transport,transport_kind,binding,source,scope,namespace)
+             SELECT ?,unixepoch(),?,?,?,?,?,?,?,?,?,?
              WHERE NOT EXISTS (SELECT 1 FROM activity WHERE ticket=?)
                AND NOT EXISTS (SELECT 1 FROM backup_attempt WHERE attempt=? OR review=?)
                AND NOT EXISTS (SELECT 1 FROM activity
                    WHERE node=? AND action='install_skillstore' AND outcome IN ('pending','unknown'))",
             params![ticket, claim.node, target.profile.root, target.profile.profile, target.destination,
-                claim.transport, claim.transport_kind, revision.binding, revision.source, revision.scope,
+                claim.transport, claim.transport_kind, revision.binding, revision.source, revision.scope, revision.namespace,
                 ticket, ticket, review.to_string(), claim.node],
         )? == 1;
         if !inserted {
             return Ok(false);
         }
-        for (prior_ticket, candidate) in replaced {
-            ensure!(
-                tx.execute(
-                    "UPDATE backup_item SET superseded_by=?
-                     WHERE ticket=? AND candidate=? AND state='unconfirmed' AND superseded_by IS NULL",
-                    params![ticket, prior_ticket, candidate],
-                )? == 1,
-                "backup item changed before supersession"
-            );
-            tx.execute(
-                "UPDATE backup_operation SET readback_generation=readback_generation+1 WHERE ticket=?",
-                [prior_ticket],
-            )?;
-        }
+        apply_peer_updates(&tx, Some(&ticket), updates)?;
         for (ordinal, candidate) in selected.iter().enumerate() {
             let item = ItemResult::with_status(candidate.clone(), Status::Pending);
             tx.execute(
@@ -252,6 +259,7 @@ impl Journal {
     pub(crate) fn reapprove_backup(
         &self,
         previous: &Snapshot,
+        revision: &Revision,
         review: Uuid,
         attempt: Uuid,
         selection: &[Candidate],
@@ -260,16 +268,19 @@ impl Journal {
         self.reconcile_failed_backups()?;
         let ticket = previous.claim.ticket;
         let tx = self.db.unchecked_transaction()?;
-        let current = self
+        let mut current = self
             .backup_snapshot(ticket)?
             .ok_or_else(|| anyhow::anyhow!("backup receipt missing"))?;
+        if !current.claim.revision.matches_verified(revision) {
+            return Ok(false);
+        }
+        current.claim.revision = revision.clone();
         if !current.can_review_again()
             || previous.readback_generation != current.readback_generation
             || current
                 .verified_absent()
                 .map(ItemResult::candidate)
                 .ne(selection.iter().cloned())
-            || competing_items(&tx, &current.claim, selection, true)?.is_none()
             || tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM backup_attempt WHERE attempt=? OR review=?)
                      OR EXISTS(SELECT 1 FROM backup_operation WHERE ticket=?)
@@ -288,14 +299,18 @@ impl Journal {
         {
             return Ok(false);
         }
+        let Some(updates) = competing_items(&tx, &current.claim, selection, true)? else {
+            return Ok(false);
+        };
+        apply_peer_updates(&tx, None, updates)?;
         for candidate in selection {
             let item = ItemResult::with_status(candidate.clone(), Status::Pending);
             write_item(&tx, ticket, &item, "unconfirmed")?;
         }
         append_attempt(&tx, ticket, attempt, review, selection)?;
         tx.execute(
-            "UPDATE backup_operation SET readback_generation=readback_generation+1 WHERE ticket=?",
-            [ticket.to_string()],
+            "UPDATE backup_operation SET readback_generation=readback_generation+1, namespace=? WHERE ticket=?",
+            params![revision.namespace, ticket.to_string()],
         )?;
         tx.commit()?;
         Ok(true)
@@ -336,8 +351,13 @@ impl Journal {
     pub(crate) fn backup_snapshot(&self, ticket: Uuid) -> Result<Option<Snapshot>> {
         self.reconcile_failed_backups()?;
         let claim = self.db.query_row(
-            "SELECT node,root,profile,destination,transport,transport_kind,binding,source,scope,readback_generation
-             FROM backup_operation WHERE ticket=?",
+            "SELECT o.node,o.root,o.profile,o.destination,o.transport,o.transport_kind,o.binding,o.source,o.scope,
+                    o.namespace,o.readback_generation,EXISTS(
+                       SELECT 1 FROM backup_operation peer JOIN backup_item i ON i.ticket=peer.ticket
+                       WHERE peer.ticket<>o.ticket AND i.state='pending'
+                         AND (peer.namespace=o.namespace OR peer.namespace IS NULL OR o.namespace IS NULL)
+                    )
+             FROM backup_operation o WHERE o.ticket=?",
             [ticket.to_string()], |row| {
                 Ok((
                     BackupClaim {
@@ -349,13 +369,14 @@ impl Journal {
                         },
                         transport: row.get(4)?,
                         transport_kind: row.get(5)?,
-                        revision: Revision { binding: row.get(6)?, source: row.get(7)?, scope: row.get(8)? },
+                        revision: Revision { binding: row.get(6)?, source: row.get(7)?, scope: row.get(8)?, namespace: row.get(9)? },
                     },
-                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         ).optional()?;
-        let Some((claim, readback_generation)) = claim else {
+        let Some((claim, readback_generation, namespace_pending)) = claim else {
             return Ok(None);
         };
         let mut stmt = self.db.prepare(
@@ -385,10 +406,16 @@ impl Journal {
             readback_generation,
             last_attempt: Uuid::parse_str(&last_attempt)?,
             superseded,
+            namespace_pending,
         }))
     }
 
-    pub(crate) fn check_backup(&self, before: &Snapshot, results: &[ItemResult]) -> Result<()> {
+    pub(crate) fn check_backup(
+        &self,
+        before: &Snapshot,
+        revision: &Revision,
+        results: &[ItemResult],
+    ) -> Result<()> {
         self.reconcile_failed_backups()?;
         let ticket = before.claim.ticket;
         let tx = self.db.unchecked_transaction()?;
@@ -399,6 +426,10 @@ impl Journal {
             return Ok(());
         }
         ensure!(
+            current.claim.revision.matches_verified(revision),
+            "wrong readback binding"
+        );
+        ensure!(
             current.unresolved().count() == results.len(),
             "incomplete readback receipt"
         );
@@ -408,15 +439,16 @@ impl Journal {
                 "wrong readback receipt"
             );
             let mut item = fresh.clone();
-            if !item.status.covered() && item.status != Status::Conflict && !item.verified_absent()
-            {
+            let safe_absence =
+                item.verified_absent() && !(before.namespace_pending || current.namespace_pending);
+            if !item.status.covered() && item.status != Status::Conflict && !safe_absence {
                 item = ItemResult::with_status(item.candidate(), Status::Unconfirmed);
             }
             write_item(&tx, ticket, &item, "unconfirmed")?;
         }
         tx.execute(
-            "UPDATE backup_operation SET readback_generation=readback_generation+1 WHERE ticket=?",
-            [ticket.to_string()],
+            "UPDATE backup_operation SET readback_generation=readback_generation+1, namespace=? WHERE ticket=?",
+            params![revision.namespace, ticket.to_string()],
         )?;
         tx.commit()?;
         Ok(())
@@ -447,18 +479,67 @@ impl Journal {
     }
 }
 
-// The transaction serializes the actual admission. A verified-absent row is
-// dormant until an explicit retry or a changed same-name replacement wins.
+struct PeerUpdate {
+    ticket: String,
+    candidate: String,
+    supersede: bool,
+}
+
+fn apply_peer_updates(
+    tx: &Transaction<'_>,
+    replacement: Option<&str>,
+    updates: Vec<PeerUpdate>,
+) -> Result<()> {
+    for PeerUpdate {
+        ticket,
+        candidate,
+        supersede,
+    } in updates
+    {
+        let changed = if supersede {
+            let replacement =
+                replacement.ok_or_else(|| anyhow::anyhow!("missing replacement ticket"))?;
+            tx.execute(
+                "UPDATE backup_item SET superseded_by=?
+                 WHERE ticket=? AND candidate=? AND state='unconfirmed' AND superseded_by IS NULL",
+                params![replacement, ticket, candidate],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE backup_item SET result=json_set(result,'$.head_revision',NULL)
+                 WHERE ticket=? AND candidate=? AND state='unconfirmed' AND superseded_by IS NULL",
+                params![ticket, candidate],
+            )?
+        };
+        ensure!(changed == 1, "backup peer changed before admission");
+        tx.execute(
+            "UPDATE backup_operation SET readback_generation=readback_generation+1 WHERE ticket=?",
+            [ticket],
+        )?;
+    }
+    Ok(())
+}
+
+// No active work may share a namespace. After verified absence, an exact
+// retry can invalidate peer readbacks. A new overlapping intent instead needs
+// a changed package under its own predecessor's binding for each shared name.
 fn competing_items(
     tx: &Transaction<'_>,
     claim: &BackupClaim,
     selected: &[Candidate],
     reapproval: bool,
-) -> Result<Option<Vec<(String, String)>>> {
+) -> Result<Option<Vec<PeerUpdate>>> {
+    let namespace = claim
+        .revision
+        .namespace
+        .as_deref()
+        .filter(|key| valid_revision(key))
+        .ok_or_else(|| anyhow::anyhow!("backup namespace unverified"))?;
     let mut stmt = tx.prepare(
-        "SELECT o.ticket,o.transport,o.binding,o.source,o.scope,o.readback_generation,i.result
+        "SELECT o.ticket,o.transport,o.binding,o.source,o.scope,o.readback_generation,i.result,
+                (o.node=? AND o.root=? AND o.profile=? AND o.destination=?), o.namespace IS NULL
          FROM backup_operation o JOIN backup_item i ON i.ticket=o.ticket
-         WHERE o.node=? AND o.root=? AND o.profile=? AND o.destination=? AND o.ticket<>?
+         WHERE (o.namespace=? OR o.namespace IS NULL) AND o.ticket<>?
            AND i.state IN ('pending','unconfirmed') AND i.superseded_by IS NULL",
     )?;
     let mut rows = stmt.query(params![
@@ -466,26 +547,51 @@ fn competing_items(
         claim.target.profile.root,
         claim.target.profile.profile,
         claim.target.destination,
+        namespace,
         claim.ticket.to_string()
     ])?;
-    let mut replaced = Vec::new();
+    let mut updates = Vec::new();
+    let mut replacements = HashSet::new();
+    let mut known_peers = HashSet::new();
     while let Some(row) = rows.next()? {
         let item: ItemResult = serde_json::from_str(&row.get::<_, String>(6)?)?;
-        let same_binding = row.get_ref(1)?.as_str()? == claim.transport
+        if !item.verified_absent() || row.get::<_, i64>(5)? <= 0 {
+            return Ok(None);
+        }
+        // A verified absence does not reserve unrelated names, even when
+        // another legacy ticket reached this namespace through a different binding.
+        // For an overlapping name, a legacy NULL remains a possible peer:
+        // neither the display route nor connector scope establishes separation.
+        let Some(next) = selected.iter().find(|next| next.name == item.name) else {
+            continue;
+        };
+        let same_binding = row.get::<_, bool>(7)?
+            && row.get_ref(1)?.as_str()? == claim.transport
             && row.get_ref(2)?.as_str()? == claim.revision.binding
             && row.get_ref(3)?.as_str()? == claim.revision.source
             && row.get_ref(4)?.as_str()? == claim.revision.scope;
-        if !item.verified_absent() || row.get::<_, i64>(5)? <= 0 || !same_binding {
-            return Ok(None);
-        }
-        if let Some(next) = selected.iter().find(|next| next.name == item.name) {
-            if reapproval || next.digest == item.digest {
+        let supersede = if reapproval {
+            false
+        } else if same_binding {
+            if next.digest == item.digest {
                 return Ok(None);
             }
-            replaced.push((row.get(0)?, item.candidate_id));
-        }
+            replacements.insert(next.name.as_str());
+            true
+        } else {
+            if row.get::<_, bool>(8)? {
+                return Ok(None);
+            }
+            known_peers.insert(next.name.as_str());
+            false
+        };
+        updates.push(PeerUpdate {
+            ticket: row.get(0)?,
+            candidate: item.candidate_id,
+            supersede,
+        });
     }
-    Ok(Some(replaced))
+    Ok(known_peers.is_subset(&replacements).then_some(updates))
 }
 
 fn append_attempt(
@@ -609,6 +715,7 @@ mod tests {
                 binding: "b".repeat(64),
                 source: "c".repeat(64),
                 scope: "d".repeat(64),
+                namespace: Some("a".repeat(64)),
             },
         }
     }
@@ -625,6 +732,408 @@ mod tests {
         let mut item = ItemResult::with_status(item, Status::Unconfirmed);
         item.head_revision = Some(0);
         item
+    }
+
+    #[test]
+    fn same_skillstore_namespace_cannot_start_twice_under_different_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path()).unwrap();
+        let original = claim(Uuid::new_v4());
+        let mut alias = claim(Uuid::new_v4());
+        alias.node = "other-node".into();
+        alias.target.profile.profile = "other-profile".into();
+        alias.target.destination = "alias".into();
+        alias.revision.binding = "e".repeat(64);
+        alias.revision.source = "f".repeat(64);
+        alias.revision.scope = "0".repeat(64);
+        let selected = [candidate('1', "fixture-skill", 'a')];
+        assert!(
+            journal
+                .begin_backup(&original, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        assert!(
+            !journal
+                .begin_backup(&alias, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        journal
+            .finish_backup(original.ticket, original.ticket, AttemptResult::Unknown)
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::open(root.path()).unwrap();
+        assert!(
+            !journal
+                .begin_backup(&alias, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        assert!(journal.backup_snapshot(alias.ticket).unwrap().is_none());
+        let exact = journal.backup_snapshot(original.ticket).unwrap().unwrap();
+        assert_eq!(exact.claim.target, original.target);
+        assert_eq!(exact.claim.revision, original.revision);
+        assert!(exact.unresolved().next().is_some());
+    }
+
+    #[test]
+    fn a_reused_route_for_another_namespace_does_not_inherit_old_contention() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path()).unwrap();
+        let original = claim(Uuid::new_v4());
+        let mut rebound = claim(Uuid::new_v4());
+        rebound.revision.binding = "e".repeat(64);
+        rebound.revision.scope = "f".repeat(64);
+        rebound.revision.namespace = Some("0".repeat(64));
+        let selected = [candidate('1', "fixture-skill", 'a')];
+        assert!(
+            journal
+                .begin_backup(&original, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        journal
+            .finish_backup(original.ticket, original.ticket, AttemptResult::Unknown)
+            .unwrap();
+        assert!(
+            journal
+                .begin_backup(&rebound, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        let retained = journal.backup_snapshot(original.ticket).unwrap().unwrap();
+        assert_eq!(retained.claim.revision, original.revision);
+        assert!(retained.unresolved().next().is_some());
+        let fresh = journal.backup_snapshot(rebound.ticket).unwrap().unwrap();
+        assert_eq!(fresh.claim.revision, rebound.revision);
+        assert!(fresh.pending());
+    }
+
+    #[test]
+    fn legacy_namespace_is_recorded_only_after_exact_readback() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path()).unwrap();
+        let original = claim(Uuid::new_v4());
+        let selected = [candidate('1', "fixture-skill", 'a')];
+        assert!(
+            journal
+                .begin_backup(&original, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        journal
+            .finish_backup(original.ticket, original.ticket, AttemptResult::Unknown)
+            .unwrap();
+        journal
+            .db
+            .execute_batch(
+                "DROP INDEX backup_namespace; ALTER TABLE backup_operation DROP COLUMN namespace;",
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::open(root.path()).unwrap();
+        let legacy = journal.backup_snapshot(original.ticket).unwrap().unwrap();
+        assert!(legacy.claim.revision.namespace.is_none());
+        let mut distinct = claim(Uuid::new_v4());
+        distinct.target.destination = "another-destination".into();
+        distinct.revision.namespace = Some("0".repeat(64));
+        let unknown = [ItemResult::with_status(
+            selected[0].clone(),
+            Status::Unconfirmed,
+        )];
+        assert!(
+            !journal
+                .begin_backup(&distinct, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        let mut wrong = original.revision.clone();
+        wrong.binding = "0".repeat(64);
+        assert!(journal.check_backup(&legacy, &wrong, &unknown).is_err());
+        let still_legacy = journal.backup_snapshot(original.ticket).unwrap().unwrap();
+        assert!(still_legacy.claim.revision.namespace.is_none());
+        assert_eq!(still_legacy.readback_generation, legacy.readback_generation);
+
+        journal
+            .check_backup(&legacy, &original.revision, &unknown)
+            .unwrap();
+        let bound = journal.backup_snapshot(original.ticket).unwrap().unwrap();
+        assert_eq!(bound.claim.revision, original.revision);
+        assert!(bound.unresolved().next().is_some());
+        assert!(
+            journal
+                .begin_backup(&distinct, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+        let mut alias = claim(Uuid::new_v4());
+        alias.target.destination = "alias".into();
+        assert!(
+            !journal
+                .begin_backup(&alias, Uuid::new_v4(), &selected)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_aliases_can_reapprove_disjoint_absent_skills_one_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let first = claim(Uuid::new_v4());
+        let mut alias = claim(Uuid::new_v4());
+        alias.target.destination = "alias".into();
+        alias.revision.binding = "e".repeat(64);
+        let first_selection = [candidate('1', "first-skill", 'a')];
+        let alias_selection = [candidate('2', "alias-skill", 'b')];
+        let journal = Journal::open(root.path()).unwrap();
+        let mut fixture_alias = alias.clone();
+        fixture_alias.revision.namespace = Some("0".repeat(64));
+        // As in the old release, both label-disjoint receipts already exist.
+        assert!(
+            journal
+                .begin_backup(&first, Uuid::new_v4(), &first_selection)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .begin_backup(&fixture_alias, Uuid::new_v4(), &alias_selection)
+                .unwrap()
+        );
+        journal
+            .db
+            .execute_batch(
+                "DROP INDEX backup_namespace; ALTER TABLE backup_operation DROP COLUMN namespace;",
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::open(root.path()).unwrap();
+        let recover = |claim: &BackupClaim, selected: &Candidate| {
+            let receipt = journal.backup_snapshot(claim.ticket).unwrap().unwrap();
+            assert!(receipt.claim.revision.namespace.is_none());
+            journal
+                .check_backup(&receipt, &claim.revision, &[absent(selected.clone())])
+                .unwrap();
+            let ready = journal.backup_snapshot(claim.ticket).unwrap().unwrap();
+            assert!(ready.can_review_again());
+            ready
+        };
+        let first_ready = recover(&first, &first_selection[0]);
+        let alias_ready = recover(&alias, &alias_selection[0]);
+
+        let mut wrong_binding = alias.clone();
+        wrong_binding.ticket = Uuid::new_v4();
+        let overlapping = [candidate('3', "first-skill", 'c')];
+        assert!(
+            !journal
+                .begin_backup(&wrong_binding, Uuid::new_v4(), &overlapping)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .backup_snapshot(wrong_binding.ticket)
+                .unwrap()
+                .is_none()
+        );
+
+        let attempt = Uuid::new_v4();
+        assert!(
+            journal
+                .reapprove_backup(
+                    &first_ready,
+                    &first.revision,
+                    Uuid::new_v4(),
+                    attempt,
+                    &first_selection
+                )
+                .unwrap()
+        );
+        let same_alias = |receipt: &Snapshot| {
+            journal
+                .reapprove_backup(
+                    receipt,
+                    &alias.revision,
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    &alias_selection,
+                )
+                .unwrap()
+        };
+        assert!(
+            !same_alias(&alias_ready),
+            "pending work still blocks across labels"
+        );
+        let mut saved = ItemResult::with_status(first_selection[0].clone(), Status::Saved);
+        saved.initial_revision = Some(1);
+        saved.head_revision = Some(1);
+        journal
+            .finish_backup(first.ticket, attempt, AttemptResult::Known(vec![saved]))
+            .unwrap();
+        assert!(same_alias(&alias_ready));
+    }
+
+    #[test]
+    fn overlapping_legacy_alias_retry_requires_sibling_readback() {
+        check_legacy_overlap(false, false);
+    }
+
+    #[test]
+    fn overlapping_unbound_legacy_alias_is_not_assumed_to_be_a_different_namespace() {
+        check_legacy_overlap(true, false);
+    }
+
+    #[test]
+    fn changed_package_can_supersede_only_its_original_binding_with_two_alias_receipts() {
+        check_legacy_overlap(false, true);
+    }
+
+    fn check_legacy_overlap(peer_unbound: bool, replace: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path()).unwrap();
+        let first = claim(Uuid::new_v4());
+        let mut alias = claim(Uuid::new_v4());
+        alias.target.destination = "alias".into();
+        alias.revision.binding = "e".repeat(64);
+        let left = [candidate('1', "shared-skill", 'a')];
+        alias.revision.scope = "f".repeat(64);
+        let right = [candidate('2', "shared-skill", 'a')];
+        let mut fixture_alias = alias.clone();
+        fixture_alias.revision.namespace = Some("0".repeat(64));
+        assert!(journal.begin_backup(&first, Uuid::new_v4(), &left).unwrap());
+        assert!(
+            journal
+                .begin_backup(&fixture_alias, Uuid::new_v4(), &right)
+                .unwrap()
+        );
+        journal
+            .db
+            .execute("UPDATE backup_operation SET namespace=NULL", [])
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::open(root.path()).unwrap();
+        let snapshot =
+            |claim: &BackupClaim| journal.backup_snapshot(claim.ticket).unwrap().unwrap();
+        journal
+            .check_backup(
+                &snapshot(&first),
+                &first.revision,
+                &[absent(left[0].clone())],
+            )
+            .unwrap();
+        journal
+            .check_backup(
+                &snapshot(&alias),
+                &alias.revision,
+                &[absent(right[0].clone())],
+            )
+            .unwrap();
+        if peer_unbound {
+            // Equivalent to a verified-absent row retained from before the
+            // upgrade; preview under the exact binding can supply its new key.
+            journal
+                .db
+                .execute(
+                    "UPDATE backup_operation SET namespace=NULL WHERE ticket=?",
+                    [alias.ticket.to_string()],
+                )
+                .unwrap();
+        }
+        let (first_ready, alias_ready) = (snapshot(&first), snapshot(&alias));
+        assert!(first_ready.can_review_again() && alias_ready.can_review_again());
+        let mut replacement = first.clone();
+        replacement.ticket = Uuid::new_v4();
+        let changed = [candidate('3', "shared-skill", 'c')];
+        let mut external = replacement.clone();
+        external.revision.binding = "0".repeat(64);
+        assert!(
+            !journal
+                .begin_backup(&external, Uuid::new_v4(), &changed)
+                .unwrap()
+        );
+        if peer_unbound {
+            assert!(
+                !journal
+                    .begin_backup(&replacement, Uuid::new_v4(), &changed)
+                    .unwrap()
+            );
+        }
+        let (active, attempt, saved_item, sibling_status) = if replace {
+            assert!(
+                journal
+                    .begin_backup(&replacement, Uuid::new_v4(), &changed)
+                    .unwrap()
+            );
+            let archive = snapshot(&first);
+            assert_eq!(
+                archive.superseded[&left[0].candidate_id],
+                replacement.ticket
+            );
+            assert_eq!(archive.items[0].head_revision, Some(0));
+            assert_eq!(archive.claim.revision, first.revision);
+            (
+                replacement.ticket,
+                replacement.ticket,
+                &changed[0],
+                Status::Conflict,
+            )
+        } else {
+            let attempt = Uuid::new_v4();
+            assert!(
+                journal
+                    .reapprove_backup(
+                        &first_ready,
+                        &first.revision,
+                        Uuid::new_v4(),
+                        attempt,
+                        &left,
+                    )
+                    .unwrap()
+            );
+            (first.ticket, attempt, &left[0], Status::Confirmed)
+        };
+        let retry_alias = || {
+            journal
+                .reapprove_backup(
+                    &alias_ready,
+                    &alias.revision,
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    &right,
+                )
+                .unwrap()
+        };
+        assert!(!retry_alias());
+        let sibling = snapshot(&alias);
+        assert_eq!(sibling.claim.revision, alias_ready.claim.revision);
+        assert!(sibling.claim.revision.matches_verified(&alias.revision));
+        assert_eq!(sibling.claim.revision.namespace.is_none(), peer_unbound);
+        assert!(sibling.superseded.is_empty() && !sibling.can_review_again());
+        assert_eq!(sibling.unresolved().count(), 1);
+        assert!(sibling.readback_generation > alias_ready.readback_generation);
+
+        let mut saved = ItemResult::with_status(saved_item.clone(), Status::Saved);
+        saved.initial_revision = Some(1);
+        saved.head_revision = Some(1);
+        journal
+            .finish_backup(active, attempt, AttemptResult::Known(vec![saved]))
+            .unwrap();
+        assert!(
+            !retry_alias(),
+            "a stale review cannot dispatch after its sibling settles"
+        );
+        journal
+            .check_backup(&sibling, &alias.revision, &[absent(right[0].clone())])
+            .unwrap();
+        let unresolved = snapshot(&alias);
+        assert!(
+            !unresolved.can_review_again(),
+            "an absence check begun while the peer was pending cannot admit another retry"
+        );
+        let mut confirmed = ItemResult::with_status(right[0].clone(), sibling_status);
+        confirmed.initial_revision = Some(1);
+        confirmed.head_revision = Some(1);
+        journal
+            .check_backup(&unresolved, &alias.revision, &[confirmed])
+            .unwrap();
+        let terminal = snapshot(&alias);
+        assert_eq!(terminal.items[0].status, sibling_status);
+        assert_eq!(terminal.last_attempt, alias.ticket);
+        assert!(terminal.superseded.is_empty() && !terminal.can_review_again());
     }
 
     #[test]
@@ -663,6 +1172,7 @@ mod tests {
         journal
             .check_backup(
                 &unknown,
+                &original.revision,
                 &[absent(unchanged.clone()), absent(previous.clone())],
             )
             .unwrap();
@@ -703,6 +1213,7 @@ mod tests {
             !journal
                 .reapprove_backup(
                     &archive,
+                    &original.revision,
                     Uuid::new_v4(),
                     Uuid::new_v4(),
                     std::slice::from_ref(&unchanged)
@@ -715,7 +1226,11 @@ mod tests {
                 .unwrap()
         );
         journal
-            .check_backup(&old_check, &[absent(unchanged), absent(previous)])
+            .check_backup(
+                &old_check,
+                &original.revision,
+                &[absent(unchanged), absent(previous)],
+            )
             .unwrap();
         assert_eq!(
             journal

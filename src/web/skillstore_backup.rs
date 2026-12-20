@@ -361,8 +361,8 @@ async fn check(
     let result = check_claim(&app, session, &before, selection).await;
     let journal = app.journal.lock().map_err(storage_error)?;
     match result {
-        Ok(items) => journal
-            .check_backup(&before, &items)
+        Ok((revision, items)) => journal
+            .check_backup(&before, &revision, &items)
             .map_err(storage_error)?,
         Err(code) => {
             journal
@@ -385,7 +385,7 @@ async fn check_claim(
     session: VaultSession,
     before: &BackupSnapshot,
     selection: Vec<Candidate>,
-) -> Result<Vec<crate::skillstore_backup::ItemResult>, Code> {
+) -> Result<(Revision, Vec<crate::skillstore_backup::ItemResult>), Code> {
     let claim = &before.claim;
     let index = machine(app, &claim.node)?;
     let route = route(app, index, session)?;
@@ -402,7 +402,9 @@ async fn check_claim(
         .await
         .map_err(node_error)?
     {
-        Response::Results { items, .. } => Ok(items),
+        Response::Results {
+            revision, items, ..
+        } => Ok((revision, items)),
         Response::Failure { failure } => Err(failure_status(failure)),
         _ => Err(Code::SERVICE_UNAVAILABLE),
     }
@@ -427,7 +429,7 @@ async fn review_again(
         return Err(Code::CONFLICT);
     }
     let (revision, items) = previews(&app, index, session, &route, target.clone()).await?;
-    if revision != before.claim.revision {
+    if !before.claim.revision.matches_verified(&revision) {
         return Err(Code::CONFLICT);
     }
     let mut exact = Vec::new();
@@ -602,7 +604,13 @@ async fn submit(
             if previous.readback_generation != generation {
                 return Err(BeforeAdmission(Code::CONFLICT));
             }
-            journal.reapprove_backup(&previous, submission.review, submission.attempt, &selected)
+            journal.reapprove_backup(
+                &previous,
+                &claim.revision,
+                submission.review,
+                submission.attempt,
+                &selected,
+            )
         } else {
             journal.begin_backup(&claim, submission.review, &selected)
         }

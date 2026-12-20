@@ -114,6 +114,15 @@ impl Enrollment {
             ],
         )
     }
+
+    fn namespace(&self) -> String {
+        // The connector authenticates the pinned store and owner. Routes,
+        // profiles and addresses can differ without changing where it writes.
+        framed_hash(
+            "manager-skillstore-backup-namespace-v1",
+            &[&self.store_id, &self.owner],
+        )
+    }
 }
 
 pub(crate) fn validate(enrollments: &[Enrollment], roots: &[Root]) -> Result<()> {
@@ -462,6 +471,8 @@ pub(crate) struct Revision {
     pub(crate) binding: String,
     pub(crate) source: String,
     pub(crate) scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) namespace: Option<String>,
 }
 
 impl Revision {
@@ -469,6 +480,18 @@ impl Revision {
         [&self.binding, &self.source, &self.scope]
             .into_iter()
             .all(|s| valid_revision(s))
+            && self.namespace.as_deref().is_none_or(valid_revision)
+    }
+
+    pub(crate) fn matches_verified(&self, verified: &Self) -> bool {
+        verified.namespace.as_deref().is_some_and(valid_revision)
+            && self.binding == verified.binding
+            && self.source == verified.source
+            && self.scope == verified.scope
+            && self
+                .namespace
+                .as_ref()
+                .is_none_or(|key| Some(key) == verified.namespace.as_ref())
     }
 }
 
@@ -585,7 +608,12 @@ impl Reply {
                         items,
                     },
                     Call::Preview { target: wanted },
-                ) => target == wanted && revision.valid() && valid_preview(items),
+                ) => {
+                    target == wanted
+                        && revision.valid()
+                        && revision.namespace.is_some()
+                        && valid_preview(items)
+                }
                 (
                     Response::Authorized { target, revision },
                     Call::Authorize {
@@ -611,8 +639,12 @@ impl Reply {
                     },
                 ) => {
                     target == wanted
-                        && revision == frozen
-                        && valid_results(items, selection, matches!(call, Call::Readback { .. }))
+                        && if matches!(call, Call::Readback { .. }) {
+                            frozen.matches_verified(revision)
+                                && valid_results(items, selection, true)
+                        } else {
+                            revision == frozen && valid_results(items, selection, false)
+                        }
                 }
                 _ => false,
             }
@@ -890,6 +922,7 @@ async fn execute(
     drop(checked);
     let credential_parent = credential.parent_revision().map_err(|_| Failure::Denied)?;
     let binding = enrollment.revision(node, &source, &credential_parent);
+    let namespace = enrollment.namespace();
     let check_credential_parent = || {
         let parent = OwnerFile::new(&enrollment.credential_file)
             .and_then(|file| file.parent_revision())
@@ -899,7 +932,9 @@ async fn execute(
         }
         Ok(())
     };
-    if frozen.as_ref().is_some_and(|old| old.binding != binding) {
+    if frozen.as_ref().is_some_and(|old| {
+        old.binding != binding || old.namespace.as_ref().is_some_and(|key| key != &namespace)
+    }) {
         return Err(Failure::BindingChanged);
     }
     let physical = if operation == "readback" {
@@ -962,7 +997,7 @@ async fn execute(
     };
     policy.recheck().map_err(|_| after)?;
     check_credential_parent().map_err(|_| after)?;
-    if let (Some(frozen), Some(selection)) = (frozen, selection) {
+    if let (Some(mut frozen), Some(selection)) = (frozen, selection) {
         let result: ConnectorReply<ItemResult> =
             serde_json::from_slice(&bytes).map_err(|_| Failure::Unknown)?;
         if result.schema != 1
@@ -971,6 +1006,9 @@ async fn execute(
             || !valid_results(&result.items, &selection, operation == "readback")
         {
             return Err(Failure::Unknown);
+        }
+        if operation == "readback" {
+            frozen.namespace = Some(namespace);
         }
         Ok(Response::Results {
             target,
@@ -1002,6 +1040,7 @@ async fn execute(
                 binding,
                 source: source_revision.unwrap(),
                 scope: result.scope_revision,
+                namespace: Some(namespace),
             },
             items: result.items,
         })

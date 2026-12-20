@@ -1112,7 +1112,105 @@ def browser_case(manager, key, clients, profiles, relay):
     print("PASS exact three browser-selected r1 archives restored; declined and sibling skills untouched; fresh browser reopened exact Activity after Manager process restart with no further save")
 
 
+def namespace_contention_case():
+    assert [name for _, name in socket.if_nameindex()] == ["lo"]
+    manager = fixture.binary("MANAGER_BIN")
+    connector_dir = ROOT / "connector-bin"
+    connector_dir.mkdir(mode=0o700)
+    connector = connector_dir / "soulsteads-skillstore"
+    shutil.copyfile(fixture.binary("SKILLSTORE_BIN"), connector)
+    connector.chmod(0o500)
+    digest = sha256(connector.read_bytes()).hexdigest()
+    node = "fixture-local"
+    other = "fixture-remote"
+    hermes = ROOT / "hermes"
+    profile = hermes / "profiles" / "atlas"
+    skill = profile / "skills" / "fixture-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: fixture-skill\ndescription: Synthetic backup fixture.\n---\n\n# Fixture\n")
+    (profile / "config.yaml").write_text("memory:\n  memory_enabled: false\n")
+    before = snapshot(profile)
+    key = secrets.token_hex(32)
+    with os.fdopen(os.open(ROOT / "key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as access:
+        access.write(key)
+    policy = ROOT / "local.toml"
+    policy.touch(mode=0o600)
+    (ROOT / "fleet.toml").write_text(f'[[machine]]\nid = "{node}"\nlocal = "{policy}"\n')
+    base = endpoint(node)
+
+    def api(url, suffix, body=None, status=200):
+        return fixture.api(url, key, base + suffix, body, status=status)
+
+    def intent(url, label):
+        preview = api(url, f"/{label}/preview")
+        return {"review": preview["review"], "ticket": str(uuid4()),
+                "selected": [chosen(preview, "fixture-skill")]}
+
+    with registry_server("namespace") as (registry, tokens):
+        local_client = RemoteStore(registry, tokens[node].read_text().strip())
+        other_client = RemoteStore(registry, tokens[other].read_text().strip())
+        store = local_client.info()["store_id"]
+        relay = RegistryRelay(int(registry.rsplit(":", 1)[1]))
+        with relay.serve() as relay_url:
+            def enrolled(actor, label):
+                return stanza(OWNER[actor], label, store, relay_url, tokens[actor], connector, digest)
+
+            root_policy = f'''id = "{node}"
+[[resource]]
+id = "marker"
+kind = "gateway"
+path = "{profile}"
+[[hermes_root]]
+id = "user"
+path = "{hermes}"
+'''
+            alias = enrolled(node, "alias")
+            original_policy = root_policy + enrolled(node, "archive") + alias
+            policy.write_text(original_policy)
+            fixture.run("namespace policy validates", [manager, "check-policy", node, policy])
+            with fixture.manager_server(manager, ROOT) as url:
+                first = intent(url, "archive")
+                relay.mode = "discard"
+                original = api(url, "/archive", first)
+                relay.mode = None
+                assert original["ticket"] == first["ticket"] and original["status"] == "unconfirmed"
+                original_trail = "/archive/receipts/" + first["ticket"]
+                attempts = relay.saves
+                duplicate = intent(url, "alias")
+                api(url, "/alias", duplicate, status=409)
+                api(url, "/alias/receipts/" + duplicate["ticket"], status=404)
+                assert relay.saves == attempts, "a second label dispatched to the same namespace"
+
+                policy.write_text(root_policy + enrolled(other, "archive") + alias)
+                try:
+                    fresh = intent(url, "archive")
+                    saved = api(url, "/archive", fresh)
+                    assert saved["ticket"] == fresh["ticket"] and saved["items"][0]["status"] == "saved"
+                    assert relay.saves == attempts + 1 and relay.commits == 1
+                    assert api(url, original_trail) == original
+                    api(url, original_trail + "/check", {}, status=409)
+                    api(url, "/alias/receipts/" + first["ticket"], status=404)
+                finally:
+                    policy.write_text(original_policy)
+
+            with fixture.manager_server(manager, ROOT) as url:
+                observed = api(url, original_trail + "/check", {})
+                assert observed["ticket"] == first["ticket"] and observed["can_review_again"]
+                assert observed["items"][0]["head_revision"] == 0
+                assert api(url, "/archive/receipts/" + fresh["ticket"]) == saved
+                assert relay.saves == attempts + 1
+            assert not local_client._call("tracked_history", owner=OWNER[node], name="fixture-skill")
+            [revision] = other_client._call("tracked_history", owner=OWNER[other], name="fixture-skill")
+            assert revision["revision"] == 1
+    assert snapshot(profile) == before
+    print("PASS: alias refusal, separate owner admission, and original receipt readback across restart")
+
+
 def main(mode):
+    if mode == "namespace":
+        namespace_contention_case()
+        fixture.verify_workers_stopped()
+        return
     with namespace(mode) as (manager, key, clients, profiles, pin, wrong_pin, relay):
         if mode == "api":
             wire_control(manager)
