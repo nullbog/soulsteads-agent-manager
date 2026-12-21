@@ -68,8 +68,15 @@ local='${join(root, "offline.toml")}'
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await page.getByText("east / harness-local · Path present", { exact: true }).waitFor();
       const cards = page.locator(".software-card");
-      assert.equal(await cards.count(), 9);
-      assert.equal(await page.getByRole("link", { name: "Latest release", exact: true }).count(), 9);
+      assert.equal(await cards.count(), 13);
+      assert.equal(await page.getByRole("link", { name: "Latest release", exact: true }).count(), 12);
+      const beta = cards.filter({ has: page.getByRole("heading", { name: "Skillstore Rust beta", exact: true }) });
+      assert.equal(await beta.getByRole("link", { name: "Preview release" }).getAttribute("href"),
+        "https://github.com/soulsteads/soulsteads-agent-skillstore/releases/tag/rust-v0.2.0-beta.1");
+      assert.equal(await beta.getByRole("button", { name: "Open managed Skillstore install" }).count(), 0);
+      assert.equal(await page.getByRole("heading", { name: "ACP", exact: true }).count(), 1);
+      assert.equal(await page.getByRole("heading", { name: "Agent Computer", exact: true }).count(), 1);
+      assert.equal(await page.getByRole("heading", { name: "Chat Connector", exact: true }).count(), 1);
       const forge = cards.filter({ has: page.getByRole("heading", { name: "Agent Forge", exact: true }) });
       assert.equal(await forge.getByRole("link", { name: "Latest release" }).getAttribute("href"),
         "https://github.com/soulsteads/soulsteads-agent-forge/releases/latest");

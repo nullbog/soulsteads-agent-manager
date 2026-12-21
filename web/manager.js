@@ -11,6 +11,10 @@
     forge: "Agent Forge",
     workboard: "Workboard",
     skillstore: "Skillstore",
+    acp: "ACP",
+    computer: "Agent Computer",
+    "chat-connector": "Chat Connector",
+    "skillstore-rust": "Skillstore Rust beta",
     hermes: "Hermes",
     openclaw: "OpenClaw",
   };
@@ -1892,10 +1896,18 @@
       const title = names[entry.kind];
       const card = box("card software-card", el("h2", title), text(entry.summary),
         box("row", badge("Catalog " + entry.tag),
-          softwareExternal("Latest release", url + "/releases/latest"),
+          entry.prerelease
+            ? softwareExternal("Preview release", url + "/releases/tag/" + entry.tag)
+            : softwareExternal("Latest release", url + "/releases/latest"),
           softwareExternal("Official install guide", url + "#readme")));
       const records = machines.filter((m) => m.online).flatMap((m) =>
         m.resources.filter((r) => r.kind === entry.kind).map((r) => ({m, r})));
+      if (entry.kind === "acp" || entry.kind === "computer" ||
+          entry.kind === "chat-connector" || entry.prerelease) {
+        card.append(text("Release reference only. Follow the product guide to install or manage it."));
+        list.append(card);
+        continue;
+      }
       card.append(el("h3", "Registered on selected machines"));
       if (!available.fleet || !machines.some((m) => m.online))
         card.append(text("No current host observations."));
