@@ -34,6 +34,10 @@ id='chat'
 kind='messaging'
 port=${server.address().port}
 messaging_web_health=true
+[[resource]]
+id='unchecked-chat'
+kind='messaging'
+port=${server.address().port}
 `);
     write("fleet.toml", `[[machine]]\nid='lab'\nlocal='${join(root, "node.toml")}'\n`);
     manager = spawn(resolve(process.env.MANAGER_BIN || "target/debug/soulsteads-agent-manager"), [
@@ -44,7 +48,7 @@ messaging_web_health=true
       once(manager, "exit").then(([code]) => { throw Error(`Manager exited: ${code}`); }),
     ]);
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || undefined });
-    for (const width of [1280, 390]) {
+    for (const width of [1280, 390, 320]) {
       healthy = false;
       const page = await browser.newPage({ viewport: { width, height: 800 } });
       await page.goto(url);
@@ -52,7 +56,20 @@ messaging_web_health=true
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await page.getByText("TCP open", { exact: true }).first().waitFor();
       await page.getByText("Messaging web not responding", { exact: true }).first().waitFor();
-      await page.getByRole("button", { name: "Messaging web findings · 1" }).click();
+      const query = page.getByRole("searchbox", { name: "Search inventory" });
+      await query.fill("unchecked-chat");
+      await page.getByText("unchecked-chat", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: /^Messaging web findings/ }).count(), 0);
+      await query.fill("");
+      const failed = page.getByRole("button", { name: "Messaging web findings · 1" });
+      if (width <= 390) assert((await failed.boundingBox()).height >= 44);
+      await failed.click();
+      await query.fill("unchecked-chat");
+      await page.getByText("No matching findings.", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: /^Messaging web findings/ }).count(), 0);
+      await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+      assert.equal(await query.inputValue(), "");
+      await failed.click();
       healthy = true;
       await page.getByRole("button", { name: "Refresh", exact: true }).click();
       await page.getByText("No matching findings.", { exact: true }).waitFor();

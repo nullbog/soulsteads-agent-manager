@@ -2427,16 +2427,21 @@
           stats.append(action);
         } else stats.append(reading);
       }
+      const findingCounts = [
+        ["attention", "Need attention", issues.length + matchingOffline.length],
+        ["unit", "Unit findings", inventory.filter((row) => row.findings.includes("unit")).length],
+        ["path", "Path findings", inventory.filter((row) => row.findings.includes("path")).length],
+        ["tcp", "TCP findings", inventory.filter((row) => row.findings.includes("tcp")).length],
+      ];
+      if (inventory.some(({ r }) => typeof r.messaging_web_responded === "boolean")) {
+        findingCounts.push(["messagingWeb", "Messaging web findings",
+          issues.filter((row) => row.findings.includes("messagingWeb")).length]);
+      }
       $("overviewMetrics").append(
         stats,
         box(
           "row findings",
-          ...[["attention", "Need attention", issues.length + matchingOffline.length],
-            ["unit", "Unit findings", inventory.filter((row) => row.findings.includes("unit")).length],
-            ["path", "Path findings", inventory.filter((row) => row.findings.includes("path")).length],
-            ["tcp", "TCP findings", inventory.filter((row) => row.findings.includes("tcp")).length],
-            ["messagingWeb", "Messaging web findings", inventory.filter((row) => row.findings.includes("messagingWeb")).length],
-          ].map(([value, label, count]) => {
+          ...findingCounts.map(([value, label, count]) => {
             const b = btn(`${label} · ${number.format(count)}`, () => applyFinding(value));
             b.setAttribute("aria-pressed", String(selectedFinding === value));
             b.dataset.finding = value;
