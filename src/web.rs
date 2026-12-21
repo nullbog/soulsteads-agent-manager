@@ -396,14 +396,27 @@ async fn inventory(
                     NodeRequest::Inventory { node: m.id.clone() },
                 )
                 .await;
+            let connection = m.vault_ssh.as_ref().map(|_| match &reply {
+                Ok(_) => "connected",
+                Err(error) => match error.downcast_ref::<SshRefusal>() {
+                    #[cfg(not(feature = "vault"))]
+                    Some(SshRefusal::Disabled) => "disabled",
+                    #[cfg(feature = "vault")]
+                    Some(SshRefusal::Locked) => "locked",
+                    #[cfg(feature = "vault")]
+                    Some(SshRefusal::Unapproved) => "unapproved",
+                    _ => "unavailable",
+                },
+            });
             let mut report = json!({
                 "id":m.id, "group":m.group,
                 "transport":if m.ssh.is_some(){"ssh"}else{"local"},
                 "online":reply.is_ok(),
                 "resources":reply.map(|r|r.resources).unwrap_or_default()
             });
-            if m.vault_ssh.is_some() {
+            if let Some(connection) = connection {
                 report["vault_ssh"] = json!(true);
+                report["vault_ssh_status"] = json!(connection);
             }
             (i, report)
         });

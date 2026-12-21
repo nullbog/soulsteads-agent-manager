@@ -13,6 +13,12 @@ The **Software** view shows official releases, installation guides, and the reso
 
 The catalog works without contacting GitHub in the background. Its release snapshots cover twelve stable products and the separate Skillstore Rust preview. ACP, Agent Computer, Chat Connector, and the Skillstore preview are release references without Manager enrollment or install controls. The **Latest release** link is the authoritative starting point for checking current stable versions and assets. The Rust preview links to its exact preview tag. Read release notes and prerequisites before changing a host.
 
+## Use the same controls over Vault SSH
+
+For each remote machine, [bind a key in Vault](vault.md#approve-an-ssh-credential-for-a-machine). Verify the host fingerprint with the host owner and restrict the authorized key to Manager’s node helper. Then unlock Vault in the calling browser tab and open **Software**. The host list distinguishes a locked vault, an unapproved binding, a disabled Vault build, and an unreachable helper. Failure to connect does not turn a vault-enrolled machine into an ordinary SSH target. If a selected machine disappears from refreshed inventory, Software keeps that selection unavailable until you choose a different scope.
+
+Manage only the resources the helper reports and the actions that the host owner has granted. The existing pinned native Skillstore install uses the same SSH connection; its artifact must be approved and staged **on the target host**, not on the Manager host. The key does not grant arbitrary shell access, package downloads, or file transfers. These rules also apply to future install, upgrade and configuration adapters. Review uncertain receipts before retrying.
+
 ## Approach for managed upgrades
 
 Add a product-specific adapter only after its fresh install, upgrade and recovery can be demonstrated on a disposable host. Manager should remain optional: products retain their own installers, services, credentials, UI, and data.
@@ -23,3 +29,16 @@ Add a product-specific adapter only after its fresh install, upgrade and recover
 4. **Define rollback honestly.** Restoring a binary is not restoring its data. If a schema changed, require the product’s verified restore path. Preserve previous artifacts and do not silently overwrite production state or restart services.
 
 Workboard is the proposed first general adapter: qualify a staged Linux archive on a stopped explicitly enrolled service, preserve the SQLite registry and config, prove a fresh install and a version transition, and exercise restore on an isolated database before supporting real machines. Treat Python-backed release environments and package-manager installs as separate adapters. Agent Manager’s own upgrade needs a separate local path so it can’t strand the console during a remote operation.
+
+## Verify the web-to-host path
+
+The [software SSH browser fixture](../tests/software-vault.sh) exercises Manager’s web UI against a disposable OpenSSH daemon and a forced-command node helper. Set `MANAGER_BIN`, `SKILLSTORE_ARTIFACT`, `NODE_PATH` and `CHROMIUM_BIN` to absolute paths, then run `bash tests/software-vault.sh` as a regular Linux user with Bubblewrap, OpenSSH, Python and a reviewed native Skillstore bundle. Use the standalone binary from the bundle, not a Python launcher. The fixture generates disposable keys, registers nine product kinds, checks one exact resource, and verifies the installed executable, registry, inactive unit definition, and receipt. It never uses a real host, running user service manager, external account, or production credential.
+
+The optional `ordinary` mode exercises the same web operations through a configured SSH alias. Use `unix-unavailable` only on a runner that blocks Unix-domain sockets: the ordinary SSH alias must work but Manager must refuse to fall back to it for a Vault-authenticated target. That mode verifies the failed-closed behavior, not a successful Vault connection.
+
+| Product coverage | What this fixture establishes |
+| --- | --- |
+| All nine catalog products | A selected remote machine reports each enrolled kind and the browser opens the exact resource. Synthetic registrations do not prove the products run. |
+| Agent Home | The browser sends a native-check request for the reviewed resource. A fixture checks the fixed arguments; it is not the real Agent Home verifier. |
+| Skillstore | Preview, confirm, and read back a fresh installation with the staged native artifact. Stable Python installation and in-place upgrades are outside this fixture. |
+| Any product | No claim of fleet-wide upgrade, configuration edit, start/stop/restart, or runtime health. Those need adapter-specific tests against actual products. |

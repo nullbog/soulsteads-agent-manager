@@ -95,6 +95,20 @@ local='${join(root, "offline.toml")}'
       await page.getByRole("button", { name: "Open managed Skillstore install" }).click();
       await page.getByRole("heading", { name: "Install Skillstore", exact: true }).waitFor();
       assert.equal(await page.getByLabel("Skillstore machine").inputValue(), "west");
+      await page.goBack();
+      await page.getByRole("heading", { name: "Software", exact: true }).waitFor();
+      assert.equal(await page.getByLabel("Machine", { exact: true }).inputValue(), "west");
+      // Model a subsequent live inventory that no longer contains the selected host.
+      // A different, online machine must not silently become the installation scope.
+      await page.route("**/api/fleet", async route => {
+        const response = await route.fetch();
+        const fleet = await response.json();
+        await route.fulfill({ response, json: fleet.filter((machine) => machine.id !== "west") });
+      });
+      await page.getByRole("button", { name: "Refresh", exact: true }).click();
+      await page.getByText("Reconnect the selected machine before reviewing an install.").waitFor();
+      assert.equal(await page.getByLabel("Machine", { exact: true }).inputValue(), "west");
+      assert.equal(await page.getByRole("button", { name: "Open managed Skillstore install" }).isEnabled(), false);
       assert.deepEqual(writes, []);
       assert.deepEqual(external, []);
       assert.deepEqual(errors, []);
