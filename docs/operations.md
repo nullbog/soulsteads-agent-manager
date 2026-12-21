@@ -43,13 +43,20 @@ From the same shell, check the configuration and start the console only if the c
   "$manager" serve manager-state --port 7810
 ```
 
-Open the printed loopback URL and enter the key from the private file. Do not post it to chat. The key is held in page memory, not URL or browser storage. Reload or sign out to clear it. To revoke a key, stop Manager, replace the file and restart.
+Open the printed loopback URL and choose **Create an owner account**, or run
+`"$manager" account-setup "$HOME/manager-state"` from a private terminal.
+Follow [first sign-in](service.md#first-sign-in) to choose or generate a
+password. Older key-only builds use the private key file. For trusted API
+clients, revoke the host key by stopping Manager, replacing the file, and
+restarting. Do not post the key or password to chat.
 
 Do not expose the listener directly; for a remote browser use a private SSH tunnel with the same loopback port at both ends. Only trust apps you operate. Keep all settings and `activity.db` private; restart to load new settings.
 
 Start in **Overview** and select a group or machine. Machine coverage counts include every selected machine. Observed resource counts also follow search and product filters. Choose **Need attention** to see unavailable machines and resources with a unit, path or TCP finding. Each affected resource counts once in that queue. The individual finding counts can overlap. Use **Inspect machine** for an unavailable machine or **Inspect resource** for a reported resource. The results are paginated, including in the runtime, agent and service views.
 
 An unavailable machine has unknown resource and unit states. Inventory, application bindings and Activity can fail independently. Refresh to recheck the affected source. An observation more than one minute old cannot authorize a service action from the console. A reported file describes presence and a TCP result describes connectivity. Verify application readiness in the owning application.
+
+Open **Software** to find the official release and install guide for each released Soulsteads product, filter registered resources by machine or group, and open the existing service controls. The bundled release snapshot is not an installed version or a live upgrade check. Unregistered software is not detected. Manager does not run external install scripts. The Skillstore card opens the existing pinned native Linux install flow; an owner must enroll the target and stage the reviewed artifact first. See [the managed software plan](managed-software.md) for what is still manual.
 
 **Before a restart**, review the registered agent links and current application bindings. These are not a list of active jobs or proof that all users are accounted for. **After a restart**, the console separates the systemd action result, fresh inventory for the exact unit, and the optional Messaging web check. The follow-up is a one-time snapshot, not ongoing monitoring. If the web check did not respond, refresh inventory to check again rather than retrying the restart. Open the owning application to verify the original session or run a private test; Manager does not send a test message.
 
@@ -195,6 +202,35 @@ After installation, verify the exact user service and check its state independen
 
 For an unconfirmed installation, use **Check installation receipt** with the exact ticket shown in Setup or Activity. Readback does not replay the request and never overwrites existing files. If the owning machine cannot resolve the ticket, inspect its private state before any further changes. Existing or partial conflicting files require owner review.
 
+### Upgrade a managed native Skillstore installation
+
+Upgrade is opt-in per machine. First follow Skillstore's release and backup
+guidance, verify the candidate executable on the owning host, and stop the exact
+registered user service. Manager requires systemd to report the expected unit
+file as loaded, inactive, with no live processes, pending job, or overrides.
+Do not race the upgrade against out-of-band changes to this installation.
+
+Keep the installed executable path, private registry path, and reviewer the
+same. In the existing `[skillstore_install]` policy, set `artifact` and
+`artifact_sha256` to the new approved candidate, add `replaces_sha256` with
+the exact current executable digest, and point `state` to a new, empty
+owner-only directory for this upgrade. Keep the previous receipt directory
+until any earlier ticket has been reconciled. This accepts a compatible
+standalone native executable, not a Python wheel or a multi-file distribution.
+
+In **Setup → Install Skillstore**, choose that machine and select **Preview
+upgrade**. Compare both digests, then confirm. The helper replaces only the
+executable and retains a private non-executable copy of the previous bytes
+(`skillstore-previous-executable`) in the receipt directory. It does not
+start the new binary, rewrite the registry, change the unit, or restart the
+service. After verifying the receipt, start the service separately through
+its existing authorized controls and confirm an authenticated registry read.
+Follow the release's migration and recovery instructions before starting or
+rolling back; Manager's executable replacement is not a registry rollback.
+
+If the request is uncertain, check its receipt instead of retrying. Do not
+delete an unresolved receipt directory or replace the policy to bypass it.
+
 ### Observe filesystem capacity
 
 Open **Storage** to compare the enrolled filesystems by machine or group. The first visit checks unobserved or old readings in scope. **Check storage** refreshes the selected scope. The bar shows used, available to ordinary users, and reserved capacity. Attention starts at 85% used and Critical at 95% of usable space, or when there is no usable capacity. The bar includes reserved capacity. Shared devices enrolled across machines are separate observations. A second enrollment of the same filesystem on one machine is shown as an alias.
@@ -256,6 +292,10 @@ To load the updated machine registrations, wait for pending work to finish befor
 
 For [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/WEB.md), enable the web connector separately. Use its real `/chat` page, not the health endpoint. For a remote loopback listener, forward a dedicated port over a separately authorized connection and configure Messaging’s allowed origins to include the exact **chat page origin**. Never expose unauthenticated chat to the network. The signed-in private workspace is a different application; register it separately in new-tab mode. Keep independent chat installations on different origins to isolate browser storage. Native sign-in, app permissions, browser cookie policy and framing restrictions remain in force.
 
+### Install the native Skillstore plugin in Hermes
+
+Use the [per-profile plugin installation guide](hermes-skillstore-plugin.md) to review and place the verified release files without activating the plugin or modifying Hermes settings.
+
 ## Node helper
 
 Build with `cargo build --release --locked` on Linux or macOS. The helper reads one JSON request from stdin and returns one JSON response. It has no listener. Use a trusted operator account and a private, operator-owned policy, outside agent-writable workspaces. Never give agents write access to the policy, executable, CLI installations or service definitions.
@@ -286,6 +326,8 @@ printf '%s' '{"op":"inventory","node":"east"}' | "$manager" node manager-state/n
 ```
 
 The installer’s `kind = "manager"` resource is a port-only probe. It accepts no profile path, unit, CLI, action grant or agent links. For other kinds, use the options below.
+
+Upgrade Manager and the target helper before registering `kind = "harness"` or `kind = "forge"`. These kinds use the same file, TCP, and opt-in systemd controls as other registered services; they add no native CLI execution.
 
 Declare one to 128 resources. Use unique short IDs (letters, numbers, dots, underscores, dashes; begin with a letter or number). `agents` are optional logical group IDs, not permissions. Set one or more of:
 
