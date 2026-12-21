@@ -538,7 +538,7 @@
     if (revokedMachines.length) {
       const affected = new Set(revokedMachines);
       fleet = fleet.map(machine => machine.vault_ssh && affected.has(machine.id)
-        ? {...machine, online: false, resources: []} : machine);
+        ? {...machine, online: false, vault_ssh_status: "unavailable", resources: []} : machine);
       updateBindingObservations();
       publishRefresh("");
     }
@@ -1279,13 +1279,13 @@
     function refreshMachines(node = selectMachine.value, ticket = "") {
       const machine = fleet.find((entry) => entry.id === node);
       const options = sorted(fleet.map((entry) => entry.id)).map((id) => {
-        const { transport } = fleet.find((entry) => entry.id === id);
-        return [id, transport];
+        const { transport, vault_ssh } = fleet.find((entry) => entry.id === id);
+        return [id, transport, Boolean(vault_ssh)];
       });
       const nextChoices = JSON.stringify(options);
       if (choices !== nextChoices) {
         selectMachine.replaceChildren(new Option("Choose a registered machine", ""), ...options.map(
-          ([id, transport]) => new Option(id + (transport === "ssh" ? " · SSH" : " · Local"), id)));
+          ([id, transport, vaultSSH]) => new Option(id + (vaultSSH ? " · Vault SSH" : transport === "ssh" ? " · SSH" : " · Local"), id)));
         choices = nextChoices;
         selectMachine.value = machine ? node : "";
       }
@@ -1852,6 +1852,15 @@
     link.rel = "noopener noreferrer";
     return link;
   }
+  function softwareVaultStatus(machine) {
+    if (machine.online) return "Connected";
+    switch (machine.vault_ssh_status) {
+      case "locked": return "Unlock Vault";
+      case "unapproved": return "Approve this machine’s key binding in Vault";
+      case "disabled": return "Vault support is disabled in this build";
+      default: return "Unavailable · Check the SSH target and node helper";
+    }
+  }
   function renderSoftware(out, {group, host, kind, q}) {
     const machines = fleet.filter((m) => (!group || m.group === group) && (!host || m.id === host));
     const unknown = machines.filter((m) => !m.online);
@@ -1861,6 +1870,18 @@
       out.append(box("warning", text("Host inventory unavailable. Software links are still available.")));
     else if (unknown.length)
       out.append(box("warning", text(`Inventory unavailable on ${unknown.length} selected ${unknown.length === 1 ? "machine" : "machines"}. Their software status is unknown.`)));
+    const vaultHosts = machines.filter((m) => m.vault_ssh);
+    if (vaultHosts.length) {
+      const details = el("details", null, "card software-connections");
+      details.append(el("summary", "Vault-backed SSH hosts"));
+      const connections = el("ul");
+      for (const m of vaultHosts) connections.append(el("li", `${m.id} · ${softwareVaultStatus(m)}`));
+      details.append(connections, btn("Open Vault", () => {
+        navigate("Vault"); focusContent();
+      }, "inspect"));
+      details.open = vaultHosts.some((m) => !m.online);
+      out.append(details);
+    }
     const cards = softwareCatalog.filter((entry) => (!kind || entry.kind === kind) &&
       [names[entry.kind], entry.repo, entry.summary].join(" ").toLowerCase().includes(q));
     const list = box("grid software-catalog");
@@ -1884,7 +1905,7 @@
           const facts = r.unit ? serviceState(r) : r.presence === "unconfigured" ? "Registered" : "Path " + r.presence;
           const button = inspectMachineButton(m.id, r.id);
           const item = el("li");
-          item.append(box("row software-resource", el("span", `${m.id} / ${r.id} · ${facts}`), button));
+          item.append(box("row software-resource", el("span", `${m.id} / ${r.id} · ${facts}${m.vault_ssh ? " · Vault SSH" : ""}`), button));
           rows.append(item);
         }
         card.append(rows);
@@ -1895,11 +1916,15 @@
           }, "inspect"));
       }
       if (entry.kind === "skillstore") {
-        const selected = machines.find((m) => m.id === host && m.online);
-        card.append(btn("Open managed Skillstore install", () => {
-          navigate("Setup", () => { setupDefaults = { skillstore: { node: selected?.id || "" } }; });
+        const target = host ? machines.find((m) => m.id === host) : null;
+        const openInstall = btn("Open managed Skillstore install", () => {
+          navigate("Setup", () => { setupDefaults = { skillstore: { node: target?.id || "" } }; });
           focusContent();
-        }, "inspect"));
+        }, "inspect");
+        openInstall.disabled = host ? !target?.online : !machines.some((m) => m.online);
+        card.append(openInstall);
+        if (openInstall.disabled)
+          card.append(text(host ? "Reconnect the selected machine before reviewing an install." : "Connect a machine before reviewing an install."));
         card.append(text("Requires a host owner to approve a pinned native Linux artifact."));
       }
       list.append(card);

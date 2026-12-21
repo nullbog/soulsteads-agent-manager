@@ -1383,3 +1383,8 @@ iframe {
 .software-card button {
   justify-self: start;
 }
+
+.software-connections {
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
