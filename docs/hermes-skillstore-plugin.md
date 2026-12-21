@@ -47,6 +47,11 @@ A pre-existing destination is never overwritten. If the acknowledgment is
 lost, review the profile again rather than assuming nothing changed. This
 check reports the matching files as already present, not as a new install.
 
+The Hermes plugin inventory labels this release's manifest **Unsupported**
+because it has no explicit `kind: standalone`. Use the installer review to
+verify the files and saved disabled state. Use Hermes' native tools for
+later enable or disable operations on this plugin.
+
 Configure the executable and an approved registry explicitly before enabling
 the plugin in Hermes; follow the
 [release-matched configuration guide](https://github.com/soulsteads/soulsteads-agent-skillstore/blob/v0.3.0/docs/usage.md#native-hermes-skillstore-plugin).

@@ -47,6 +47,7 @@ path=${quoted(hermes)}
 id="research"
 kind="hermes"
 path=${quoted(profile)}
+hermes_plugins={root="primary",profile="research"}
 [[resource]]
 id="writing"
 kind="hermes"
@@ -60,7 +61,10 @@ artifact=${quoted(artifact)}
     const lines = createInterface({ input: child.stdout });
     const [origin] = await once(lines, "line");
     assert.match(origin, /^http:\/\/127\.0\.0\.1:/);
-    browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM, chromiumSandbox: true });
+    const unrelated = path.join(profile, "plugins", "reporting");
+    fs.mkdirSync(unrelated, { mode: 0o700 });
+    fs.writeFileSync(path.join(unrelated, "plugin.yaml"), "name: reporting\nkind: standalone\n", { mode: 0o600 });
     const page = await browser.newPage({ viewport: { width: 390, height: 840 } });
     await page.goto(origin);
     await page.getByLabel("Access key").fill(key);
@@ -99,6 +103,18 @@ artifact=${quoted(artifact)}
     }
     await review.click();
     await page.getByText("already present and disabled", { exact: false }).waitFor();
+    const inventory = await page.evaluate(async (token) => {
+      const response = await fetch("/api/hermes-plugins/lab/research", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error(`Unexpected inventory response ${response.status}`);
+      return response.json();
+    }, key);
+    assert.equal(inventory.outcome, "listed");
+    assert.deepEqual(inventory.plugins, [
+      { id: "reporting", status: "not_enabled", can_disable: false },
+      { id: "skillstore", status: "unsupported", can_disable: false },
+    ]);
     await select.selectOption("writing");
     await review.click();
     await page.getByText("could not be verified", { exact: false }).waitFor();

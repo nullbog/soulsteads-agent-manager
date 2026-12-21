@@ -52,6 +52,7 @@ struct Resource {
     #[serde(default)]
     agents: Vec<String>,
     display_name: Option<String>,
+    hermes_plugins: Option<crate::hermes_plugins::Enrollment>,
     #[serde(default)]
     messaging_web_health: bool,
 }
@@ -87,6 +88,11 @@ pub enum Request {
         node: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         review: Option<hermes::Review>,
+    },
+    HermesPlugins {
+        node: String,
+        resource: String,
+        request: crate::hermes_plugins::Operation,
     },
     SkillstoreInstall {
         node: String,
@@ -600,6 +606,17 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
     let mut ids = HashSet::new();
     let mut units = HashSet::new();
     for r in &policy.resource {
+        if let Some(grant) = &r.hermes_plugins {
+            ensure!(
+                r.kind == Kind::Hermes,
+                "plugin grant needs a Hermes resource"
+            );
+            let path = r
+                .path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("plugin grant needs a Hermes profile path"))?;
+            grant.validate(&policy.hermes_root, path, r.cli.as_deref())?;
+        }
         ensure!(
             r.display_name
                 .as_deref()
@@ -734,6 +751,51 @@ where
     Ok(items.into_iter().map(Option::unwrap).collect())
 }
 
+pub(crate) async fn hermes_plugins(
+    file: &Path,
+    node: &str,
+    resource: &str,
+    operation: crate::hermes_plugins::Operation,
+) -> crate::hermes_plugins::Reply {
+    use crate::hermes_plugins::{Outcome, Reply};
+    let Ok(path) = std::path::absolute(file) else {
+        return Reply::empty(node, resource, Outcome::Unavailable);
+    };
+    let Ok(retained) = crate::policy_edit::RetainedPolicy::for_operation(&path, operation.effect())
+    else {
+        return Reply::empty(node, resource, Outcome::Unavailable);
+    };
+    let Ok(policy) = parse_policy(&retained.text, node) else {
+        return Reply::empty(node, resource, Outcome::Unavailable);
+    };
+    if !operation.valid() || !valid(resource) {
+        return Reply::empty(node, resource, Outcome::Refused);
+    }
+    let Some(item) = policy
+        .resource
+        .into_iter()
+        .find(|item| item.id == resource && item.kind == Kind::Hermes)
+    else {
+        return Reply::empty(node, resource, Outcome::NotEnrolled);
+    };
+    let (Some(home), Some(enrollment)) = (item.path, item.hermes_plugins) else {
+        return Reply::empty(node, resource, Outcome::NotEnrolled);
+    };
+    crate::hermes_plugins::run(
+        crate::hermes_plugins::Target {
+            node,
+            resource,
+            home: &home,
+            cli: item.cli,
+            enrollment,
+            roots: &policy.hermes_root,
+            policy: &retained,
+        },
+        operation,
+    )
+    .await
+}
+
 pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
     let mut handle = open_regular_file(file, "node policy")?;
     if matches!(request, Request::Act { .. }) {
@@ -746,6 +808,7 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
         Request::Storage { .. }
         | Request::Docker { .. }
         | Request::DiscoverHermes { .. }
+        | Request::HermesPlugins { .. }
         | Request::SkillstoreInstall { .. }
         | Request::HermesSkillstorePlugin { .. }
         | Request::SkillstoreBackup { .. } => {
@@ -767,6 +830,7 @@ pub async fn dispatch(file: &Path, request: Request) -> Result<Reply> {
         Request::Storage { .. }
         | Request::Docker { .. }
         | Request::DiscoverHermes { .. }
+        | Request::HermesPlugins { .. }
         | Request::SkillstoreInstall { .. }
         | Request::HermesSkillstorePlugin { .. }
         | Request::SkillstoreBackup { .. } => unreachable!(),
