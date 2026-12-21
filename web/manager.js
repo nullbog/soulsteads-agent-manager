@@ -34,6 +34,7 @@
     unit: "Unit findings",
     path: "Path findings",
     tcp: "TCP findings",
+    messagingWeb: "Messaging web findings",
   };
   const filters = ["query", "group", "machine", "product", "finding", "serviceState", "outcome"];
   const pageSize = 36;
@@ -947,6 +948,11 @@
           r.listening ? "good" : "warn",
         ),
       );
+    if (typeof r.messaging_web_responded === "boolean")
+      chips.push(
+        badge(r.messaging_web_responded ? "Messaging web responding" : "Messaging web not responding",
+          r.messaging_web_responded ? "good" : "warn"),
+      );
     return chips;
   }
   function resourceFindings(r) {
@@ -954,6 +960,7 @@
     if (r.unit && serviceState(r) !== "Running") result.push("unit");
     if (["missing", "unavailable"].includes(r.presence)) result.push("path");
     if (r.listening === false) result.push("tcp");
+    if (r.messaging_web_responded === false) result.push("messagingWeb");
     return result;
   }
   function paginate(items, draw, empty) {
@@ -2213,6 +2220,7 @@
             ["unit", "Unit findings", inventory.filter((row) => row.findings.includes("unit")).length],
             ["path", "Path findings", inventory.filter((row) => row.findings.includes("path")).length],
             ["tcp", "TCP findings", inventory.filter((row) => row.findings.includes("tcp")).length],
+            ["messagingWeb", "Messaging web findings", inventory.filter((row) => row.findings.includes("messagingWeb")).length],
           ].map(([value, label, count]) => {
             const b = btn(`${label} · ${number.format(count)}`, () => applyFinding(value));
             b.setAttribute("aria-pressed", String(selectedFinding === value));

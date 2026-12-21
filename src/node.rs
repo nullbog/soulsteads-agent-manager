@@ -1,3 +1,5 @@
+mod messaging_health;
+
 use crate::disk::{self, Enrollment};
 use crate::docker;
 use crate::hermes::{self, Discovery, Root};
@@ -50,6 +52,8 @@ struct Resource {
     #[serde(default)]
     agents: Vec<String>,
     display_name: Option<String>,
+    #[serde(default)]
+    messaging_web_health: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -121,6 +125,8 @@ pub struct Item {
     pub unit: Option<String>,
     pub service: Option<Service>,
     pub listening: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messaging_web_responded: Option<bool>,
     pub revision: String,
     pub agents: Vec<String>,
 }
@@ -165,8 +171,10 @@ pub(crate) const MAX_INVENTORY_RESOURCES: usize = 128;
 const INVENTORY_CONCURRENCY: usize = 16;
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(3);
 const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const MESSAGING_HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) const INVENTORY_PROBE_BUDGET: Duration = OBSERVE_TIMEOUT
     .saturating_add(PORT_PROBE_TIMEOUT)
+    .saturating_add(MESSAGING_HEALTH_TIMEOUT)
     .saturating_mul(MAX_INVENTORY_RESOURCES.div_ceil(INVENTORY_CONCURRENCY) as u32);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -297,17 +305,29 @@ impl Resource {
                 actions.push(Action::Start);
             }
         }
-        let listening = if let Some(port) = self.port {
-            Some(matches!(
-                timeout(
-                    PORT_PROBE_TIMEOUT,
-                    TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-                )
-                .await,
-                Ok(Ok(_))
-            ))
+        let (listening, messaging_web_responded) = if let Some(port) = self.port {
+            let stream = timeout(
+                PORT_PROBE_TIMEOUT,
+                TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+            )
+            .await;
+            let listening = matches!(stream, Ok(Ok(_)));
+            let responded = if self.messaging_web_health {
+                Some(match stream {
+                    Ok(Ok(stream)) => timeout(
+                        MESSAGING_HEALTH_TIMEOUT,
+                        messaging_health::responds(stream, port),
+                    )
+                    .await
+                    .unwrap_or(false),
+                    _ => false,
+                })
+            } else {
+                None
+            };
+            (Some(listening), responded)
         } else {
-            None
+            (None, None)
         };
         let mut item = Item {
             id: self.id.clone(),
@@ -317,6 +337,7 @@ impl Resource {
             unit: self.unit.clone(),
             service,
             listening,
+            messaging_web_responded: None,
             revision: String::new(),
             agents: self.agents.clone(),
         };
@@ -324,6 +345,8 @@ impl Resource {
         hash.update(policy);
         hash.update(serde_json::to_vec(&item).unwrap());
         item.revision = format!("{:x}", hash.finalize());
+        // Endpoint response is display evidence, not authority to control a unit.
+        item.messaging_web_responded = messaging_web_responded;
         // Elapsed time is display data, not a change to action authority.
         if let Some(service) = &mut item.service {
             service.uptime_seconds = monotonic_us().and_then(|now| service.uptime_at(now));
@@ -594,6 +617,10 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
                 && r.agents.len() <= 32
                 && r.agents.iter().all(|s| valid(s)),
             "invalid resource"
+        );
+        ensure!(
+            !r.messaging_web_health || r.kind == Kind::Messaging && r.port.is_some(),
+            "Messaging web health needs a messaging resource and port"
         );
         if r.kind == Kind::Manager {
             ensure!(
