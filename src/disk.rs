@@ -595,6 +595,7 @@ mod tests {
         let fleet = crate::transport::Fleet {
             machine: vec![crate::transport::Machine {
                 id: "west".into(),
+                hostname: None,
                 local: Some(root.path().join("policy")),
                 ssh: None,
                 group: "lab".into(),

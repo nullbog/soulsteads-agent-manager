@@ -448,6 +448,7 @@ async fn inventory(
             });
             let mut report = json!({
                 "id":m.id, "group":m.group,
+                "hostname":m.hostname,
                 "transport":if m.ssh.is_some(){"ssh"}else{"local"},
                 "online":reply.is_ok(),
                 "resources":reply.map(|r|r.resources).unwrap_or_default()

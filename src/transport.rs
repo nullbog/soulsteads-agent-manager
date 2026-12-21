@@ -49,6 +49,7 @@ pub struct Fleet {
 #[serde(deny_unknown_fields)]
 pub struct Machine {
     pub id: String,
+    pub hostname: Option<String>,
     pub local: Option<PathBuf>,
     pub ssh: Option<String>,
     #[serde(default)]

@@ -2642,10 +2642,11 @@
         }
       }, `No matching ${product} entries reported. ${setup}`);
     } else if (tab === "Machines") {
-      const matches = machines.filter((m) => match(m.id, m.group, m.transport));
+      const label = (m) => m.hostname || m.id;
+      const matches = machines.filter((m) => match(label(m), m.id, m.group, m.transport));
       paginate(matches, (page) => grid(page.map((m) =>
         box("card inventory-row",
-          box("item-identity", el("h3", m.id), el("small", [m.group, m.vault_ssh ? "Vault-backed SSH" : m.transport.toUpperCase()].filter(Boolean).join(" · "))),
+          box("item-identity", el("h3", label(m)), el("small", [m.group, m.vault_ssh ? "Vault-backed SSH" : m.transport.toUpperCase()].filter(Boolean).join(" · "))),
           box("item-kind", badge(m.online ? "Reporting" : "Unavailable", m.online ? "good" : "warn")),
           box("item-observations", el("small", m.online ? `${number.format(m.resources.length)} resources` : "No inventory")),
           box("row controls", inspectMachineButton(m.id)),
