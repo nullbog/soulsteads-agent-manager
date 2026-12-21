@@ -908,6 +908,8 @@
     const {prior, ...i} = intent;
     intent = null;
     $("confirm").close();
+    const actionView = location.href;
+    const actionFocus = document.activeElement;
     if (Date.now() - readAt > 60000) {
       $("notice").textContent = "Observation expired. Refresh first.";
       return;
@@ -942,7 +944,11 @@
     if (session !== current) return;
     lock(false);
     const snapshot = await refresh(message);
-    if (session === current && i.action === "restart") showServiceRecovery(i, prior, outcome, snapshot);
+    if (session !== current || i.action !== "restart") return;
+    showServiceRecovery(i, prior, outcome, snapshot);
+    if (location.href === actionView &&
+        (document.activeElement === document.body || document.activeElement === actionFocus))
+      focusContent("serviceRecoveryTitle");
   };
   function cancelConfirmation() {
     intent = null;

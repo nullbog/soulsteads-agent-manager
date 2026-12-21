@@ -31,6 +31,7 @@ async function exercise(browser, url, key, width) {
   let calls = 0;
   let inventoryFails = false;
   let nextOutcome = "verified";
+  let actionGate;
   let next = { ...after, messaging_web_responded: false };
   const binding = { node: "lab", resource: "shared-chat", name: "Private chat", url: "http://127.0.0.1:3420/chat", embed: false };
   await page.route("**/api/apps", r => r.fulfill({ json: [binding] }));
@@ -41,6 +42,7 @@ async function exercise(browser, url, key, width) {
     assert.deepEqual([request.node, request.id, request.action, request.revision], ["lab", "shared-chat", "restart", "prior-check"]);
     calls++;
     snapshot = machine([next, profile, unrelated]);
+    await actionGate;
     await r.fulfill({ json: { outcome: nextOutcome } });
   });
   await page.goto(url);
@@ -64,6 +66,15 @@ async function exercise(browser, url, key, width) {
   await confirm();
   await expectText(panel, "Systemd verified the restart; fresh inventory reports a running service.");
   await expectText(panel, "Messaging web: No matching response yet.");
+  const heading = panel.getByRole("heading", { name: "Restart follow-up", exact: true });
+  const focus = await heading.evaluate((element) => ({
+    focused: document.activeElement === element,
+    active: document.activeElement.tagName,
+    scrollTop: window.scrollY,
+  }));
+  assert.equal(focus.focused, true, JSON.stringify(focus));
+  const visibleHeading = await heading.boundingBox();
+  assert(visibleHeading.y >= 0 && visibleHeading.y < 850, JSON.stringify(visibleHeading));
   await panel.getByText("Agent and job recovery: Not verified.", { exact: false }).waitFor();
   assert.equal(await panel.getByRole("link", { name: /Private chat/ }).getAttribute("href"), binding.url);
   assert.equal(calls, 1);
@@ -101,6 +112,21 @@ async function exercise(browser, url, key, width) {
   await confirm();
   await expectText(panel, "Restart was not verified. Inspect the service and its Activity receipt before retrying.");
   assert.equal(calls, 5);
+  await dismiss();
+
+  await reset();
+  nextOutcome = "verified";
+  let releaseAction;
+  actionGate = new Promise((resolve) => { releaseAction = resolve; });
+  const sent = page.waitForRequest((request) => request.url().endsWith("/api/act"));
+  await confirm();
+  await sent;
+  if (await page.locator("#menu").isVisible()) await page.locator("#menu").click();
+  await button("Activity").click();
+  releaseAction();
+  await expectText(panel, "Systemd verified the restart; fresh inventory reports a running service.");
+  assert.equal(await page.locator("#title").evaluate((element) => document.activeElement === element), true);
+  assert.equal(calls, 6);
   if (await page.locator("#menu").isVisible()) await page.locator("#menu").click();
   await button("Sign out").click();
   assert.equal(await panel.isVisible(), false);
