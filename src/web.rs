@@ -531,6 +531,15 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
             }),
         )
         .route(
+            "/software.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../web/software.js"),
+                )
+            }),
+        )
+        .route(
             "/manager.js",
             get(|| async {
                 (

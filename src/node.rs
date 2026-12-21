@@ -60,6 +60,8 @@ pub enum Kind {
     Router,
     Workboard,
     Gateway,
+    Harness,
+    Forge,
     Skillstore,
 }
 #[derive(Serialize, Deserialize)]
