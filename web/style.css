@@ -1410,3 +1410,14 @@ iframe {
   margin-block: 12px;
   overflow-wrap: anywhere;
 }
+
+.service-recovery {
+  margin: 0 0 16px;
+  overflow-wrap: anywhere;
+}
+.service-recovery h2 {
+  margin: 0;
+}
+.service-recovery li + li {
+  margin-top: 4px;
+}

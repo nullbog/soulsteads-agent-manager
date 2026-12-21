@@ -84,6 +84,13 @@
           </div>
         </header>
         <p id="notice" role="status"></p>
+        <section id="serviceRecovery" class="card service-recovery" aria-labelledby="serviceRecoveryTitle" hidden>
+          <div class="row section-header">
+            <h2 id="serviceRecoveryTitle" tabindex="-1">Restart follow-up</h2>
+            <button type="button" id="dismissRecovery">Dismiss</button>
+          </div>
+          <div id="serviceRecoveryDetails" aria-live="polite"></div>
+        </section>
         <section id="overviewSummary" aria-label="Inventory coverage and findings" hidden>
           <div id="overviewMetrics"></div>
           <details class="coverage-note">

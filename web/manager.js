@@ -372,6 +372,7 @@
     key = "";
     busy = false;
     intent = null;
+    closeServiceRecovery();
     inspectedAgent = null;
     inspectedMachine = null;
     policyDraft = null;
@@ -579,6 +580,7 @@
     const vaultToken = activeVaultSession();
     const request = ++fleetRead;
     const started = Date.now();
+    let refreshedFleet = null;
     const endpoints = Object.keys(sources);
     for (const name of endpoints) loading.add(name);
     lock(true);
@@ -594,6 +596,7 @@
         if (session !== current || (name === "fleet" && (vaultSession !== vaultToken || request !== fleetRead))) return;
         entering = $("shell").hidden;
         absorbSource(name, data, started);
+        if (name === "fleet") refreshedFleet = data;
         $("login").hidden = true;
         $("shell").hidden = false;
         $("problem").textContent = "";
@@ -619,6 +622,7 @@
       return;
     }
     lock(false);
+    return request === fleetRead && vaultToken === activeVaultSession() ? refreshedFleet : null;
   }
   function absorbSource(name, data, started) {
     available[name] = !!data;
@@ -807,6 +811,66 @@
       if (current()) $("go").disabled = false;
     });
   }
+  function registeredServiceImpact(m, unit) {
+    const ids = [...new Set(unit.agents)];
+    const section = box("profile-impact", el("strong", "Registered agent links on this machine"));
+    if (!ids.length) {
+      section.append(text("No agent links are registered. This does not mean the service is unused."));
+      return section;
+    }
+    const list = el("ul");
+    for (const id of ids) {
+      const resources = m.resources.filter((r) =>
+        r !== unit && ["home", "hermes", "openclaw"].includes(r.kind) &&
+        r.presence !== "unconfigured" && agentIds(r).includes(id));
+      const names = resources.slice(0, 4).map((r) => r.id).join(", ");
+      const extra = resources.length > 4 ? ` and ${resources.length - 4} more` : "";
+      list.append(el("li", `${id} · ${names ? names + extra : "No registered profile in inventory"}`));
+    }
+    section.append(list);
+    return section;
+  }
+  function closeServiceRecovery() {
+    $("serviceRecovery").hidden = true;
+    $("serviceRecoveryDetails").replaceChildren();
+  }
+  $("dismissRecovery").onclick = () => {
+    closeServiceRecovery();
+    focusContent();
+  };
+  function showServiceRecovery(i, prior, outcome, snapshot) {
+    const machine = snapshot?.find((m) => m.id === i.node && m.online);
+    const r = machine?.resources.find((r) => r.id === i.id && r.unit === prior.unit && r.kind === prior.kind);
+    const matchesNewRun = !!r && serviceState(r) === "Running" &&
+      r.service.invocation !== prior.invocation;
+    const unitVerified = outcome === "verified" && matchesNewRun;
+    const unitResult = outcome !== "verified"
+      ? "Restart was not verified. Inspect the service and its Activity receipt before retrying."
+      : !r
+        ? "Systemd verified the restart, but fresh inventory for this exact service is unavailable."
+        : unitVerified
+          ? "Systemd verified the restart; fresh inventory reports a running service."
+          : "Systemd verified the restart, but fresh inventory no longer confirms a new running service.";
+    const checks = el("ul");
+    checks.append(el("li", unitResult));
+    if (prior.kind === "messaging") {
+      let web = "Messaging web: Not checked against a confirmed running service.";
+      if (unitVerified) {
+        web = r.messaging_web_responded === true ? "Messaging web: Endpoint responded."
+          : r.messaging_web_responded === false ? "Messaging web: No matching response yet."
+          : "Messaging web: No web health check configured.";
+      }
+      checks.append(el("li", web));
+    }
+    checks.append(el("li", "Agent and job recovery: Not verified. Check the original session or run a private test in the owning app."));
+    const details = $("serviceRecoveryDetails");
+    details.replaceChildren(
+      text(`${i.node} / ${i.id} · ${prior.unit}. This is a snapshot from immediately after the restart attempt.`),
+      checks,
+      nativeLinks(i.node, i.id, null, "Open the owning application"),
+    );
+    $("serviceRecovery").hidden = false;
+  }
   function confirm(m, r, action) {
     if (busy || intent) return;
     if (Date.now() - readAt > 60000) {
@@ -820,6 +884,7 @@
       id: r.id,
       revision: r.revision,
       action,
+      prior: {unit: r.unit, kind: r.kind, invocation: r.service?.invocation},
     };
     $("question").textContent = cap(action) + " " + m.id + " / " + r.id + "?";
     $("impact").textContent =
@@ -832,14 +897,18 @@
       const impact = serviceImpact(m, r);
       $("impactApps").append(impact);
       refreshImpactNames(m, r, impact);
+    } else if (action !== "check" && r.unit) {
+      $("impactApps").append(registeredServiceImpact(m, r));
     }
     if (action !== "check")
       $("impactApps").append(
         text("Inventory cannot establish active jobs or every affected user."),
         nativeLinks(m.id, r.id, r, "Current application bindings"),
       );
+    if (action === "restart")
+      $("impactApps").append(text("After restart, Manager checks the service again. Verify the original agent session separately."));
     // Keep the action below the complete impact list, including on narrow screens.
-    if (r.kind === "hermes" && r.unit && action !== "check")
+    if (r.unit && action !== "check")
       $("go").setAttribute("aria-describedby", "impactApps");
     else $("go").removeAttribute("aria-describedby");
     $("go").textContent = "Confirm " + action;
@@ -848,20 +917,24 @@
   }
   $("go").onclick = async () => {
     if (!intent || busy || $("go").disabled) return;
-    const i = intent;
+    const {prior, ...i} = intent;
     intent = null;
     $("confirm").close();
+    const actionView = location.href;
+    const actionFocus = document.activeElement;
     if (Date.now() - readAt > 60000) {
       $("notice").textContent = "Observation expired. Refresh first.";
       return;
     }
     const current = session;
     lock(true);
-    let message;
+    closeServiceRecovery();
+    let message, outcome;
     const target = `${i.node} / ${i.id} · ${i.action}`;
     $("notice").textContent = target + " in progress…";
     try {
       const result = await api("act", i);
+      outcome = result.outcome;
       message =
         target +
         ": " +
@@ -882,7 +955,12 @@
     }
     if (session !== current) return;
     lock(false);
-    await refresh(message);
+    const snapshot = await refresh(message);
+    if (session !== current || i.action !== "restart") return;
+    showServiceRecovery(i, prior, outcome, snapshot);
+    if (location.href === actionView &&
+        (document.activeElement === document.body || document.activeElement === actionFocus))
+      focusContent("serviceRecoveryTitle");
   };
   function cancelConfirmation() {
     intent = null;
