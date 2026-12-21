@@ -213,10 +213,12 @@
     button.prepend(icon);
     return button;
   }
-  function select(id, label, items) {
+  function select(id, label, items, retainSelection = false) {
     const e = $(id),
       prev = e.value;
     const options = [["", label], ...items];
+    if (retainSelection && prev && !items.some(([value]) => value === prev))
+      options.push([prev, prev + " · Unavailable"]);
     if (e.options.length === options.length && options.every(([value, text], i) =>
       e.options[i].value === value && e.options[i].text === text,
     )) return;
@@ -629,9 +631,9 @@
     const machineIds = new Set([
       ...fleet.map((m) => m.id), ...apps.map((a) => a.node), ...receipts.map((r) => r.node),
     ]);
-    select("machine", "All machines", sorted(machineIds).map((id) => [id, id]));
+    select("machine", "All machines", sorted(machineIds).map((id) => [id, id]), tab === "Software");
     const groups = new Set(fleet.map((m) => m.group).filter(Boolean));
-    select("group", "All groups", sorted(groups).map((id) => [id, id]));
+    select("group", "All groups", sorted(groups).map((id) => [id, id]), tab === "Software");
     $("time").textContent = loading.has("fleet") ? "Updating inventory…" : formatReadTime();
     const missing = Object.entries(sources)
       .filter(([name]) => !loading.has(name) && !available[name])

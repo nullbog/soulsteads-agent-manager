@@ -15,7 +15,7 @@ The catalog works without contacting GitHub in the background. Its included rele
 
 ## Use the same controls over Vault SSH
 
-For each remote machine, [bind a key in Vault](vault.md#approve-an-ssh-credential-for-a-machine). Verify the host fingerprint with the host owner and restrict the authorized key to Manager’s node helper. Then unlock Vault in the calling browser tab and open **Software**. The host list distinguishes a locked vault, an unapproved binding, a disabled Vault build, and an unreachable helper. Failure to connect does not turn a vault-enrolled machine into an ordinary SSH target.
+For each remote machine, [bind a key in Vault](vault.md#approve-an-ssh-credential-for-a-machine). Verify the host fingerprint with the host owner and restrict the authorized key to Manager’s node helper. Then unlock Vault in the calling browser tab and open **Software**. The host list distinguishes a locked vault, an unapproved binding, a disabled Vault build, and an unreachable helper. Failure to connect does not turn a vault-enrolled machine into an ordinary SSH target. If a selected machine disappears from refreshed inventory, Software keeps that selection unavailable until you choose a different scope.
 
 Manage only the resources the helper reports and the actions that the host owner has granted. The existing pinned native Skillstore install uses the same SSH connection; its artifact must be approved and staged **on the target host**, not on the Manager host. The key does not grant arbitrary shell access, package downloads, or file transfers. These rules also apply to future install, upgrade and configuration adapters. Review uncertain receipts before retrying.
 
