@@ -31,6 +31,7 @@ struct Manager {
     root: PathBuf,
     fleet: Fleet,
     host: String,
+    origin: String,
     auth: String,
     csp: axum::http::HeaderValue,
     #[cfg(feature = "vault")]
@@ -359,8 +360,7 @@ fn legacy_bearer(app: &App, headers: &axum::http::HeaderMap) -> bool {
 
 async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
-    let origin = format!("http://{}", app.host);
-    let same_origin = h.get("origin").is_some_and(|v| v == origin.as_str());
+    let same_origin = h.get("origin").is_some_and(|v| v == app.origin.as_str());
     let path = req.uri().path();
     let owner_public = matches!(
         (req.method().as_str(), path),
@@ -385,6 +385,7 @@ async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response 
     let browser = h.contains_key("sec-fetch-site");
     let legacy_allowed = legacy_bearer(&app, h)
         && (!browser || matches!(owner::setup(&app.root), Ok(owner::Setup::Legacy)));
+
     let mut session = None;
     let mut res = if h.get("host").is_none_or(|v| v != app.host.as_str())
         || ((h.contains_key("origin") || protected_write) && !same_origin)
@@ -709,11 +710,53 @@ pub fn check_fleet(root: PathBuf, port: u16) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn public_console_requires_a_canonical_https_origin() {
+    let https = public_console("https://manager.example.com").unwrap();
+    assert_eq!(console_host(&https), "manager.example.com");
+    assert_eq!(
+        https.origin().ascii_serialization(),
+        "https://manager.example.com"
+    );
+    for bad in [
+        "http://manager.example.com",
+        "https://user@manager.example.com",
+        "https://manager.example.com/path",
+        "https://manager.example.com?x=1",
+        "https://manager.example.com#x",
+        "https://manager.example.com:443",
+        "https://manager.example.com/",
+        " https://manager.example.com",
+    ] {
+        assert!(public_console(bad).is_err(), "accepted {bad}");
+    }
+}
+
+fn public_console(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw)?;
+    anyhow::ensure!(
+        url.scheme() == "https" && url.origin().ascii_serialization() == raw,
+        "SOULSTEADS_MANAGER_HTTPS_ORIGIN must be a canonical HTTPS origin without a trailing slash"
+    );
+    Ok(url)
+}
+
 pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
+    let public = std::env::var_os("SOULSTEADS_MANAGER_HTTPS_ORIGIN")
+        .map(|s| {
+            let raw = s
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("HTTPS origin is not UTF-8"))?;
+            public_console(raw)
+        })
+        .transpose()?;
     let (root, key, fleet) = configuration(root)?;
     owner::setup(&root)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let console = console_url(listener.local_addr()?.port());
+    let console = match public {
+        Some(public) => public,
+        None => console_url(listener.local_addr()?.port()),
+    };
     check_origins(&fleet, &console)?;
     let host = console_host(&console);
     let app = Arc::new(Manager {
@@ -730,6 +773,7 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         root,
         fleet,
         host: host.to_owned(),
+        origin: console.origin().ascii_serialization(),
         auth: format!("Bearer {key}"),
         owner_sessions: Default::default(),
         owner_auth_pending: Arc::new(Semaphore::new(1)),

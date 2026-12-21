@@ -86,6 +86,10 @@ The installer checks a stable process ID, the sign-in page and rejection of unau
 
 All state is under `~/.soulsteads-agent-manager` (0700): `key` and (when set up) `owner-account.json` (0600), `bin/soulsteads-agent-manager`, `node.toml`, `fleet.toml` and `activity.db`. The service runs independently of your checkout. For CLI use, add `~/.soulsteads-agent-manager/bin` to your shell’s PATH.
 
+### Private HTTPS reverse proxy
+
+By default the console validates the loopback host and origin. To use a private TLS reverse proxy, set `SOULSTEADS_MANAGER_HTTPS_ORIGIN` in the service environment to the exact browser origin, for example `https://manager.example.com`, without a trailing slash. The listener stays on loopback. Pass the original `Host` and `Origin` through unchanged; the service does not use forwarded headers for these checks. Do not expose the upstream port directly. The bearer key remains required for protected API calls.
+
 ## Add your first profile
 
 If you use Hermes, wait for pending actions to finish, then append a resource like this to `node.toml`. Replace the example path with the absolute directory containing the intended `config.yaml`. Keep the existing `id = "local"` and console probe.
