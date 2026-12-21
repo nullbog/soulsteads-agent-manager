@@ -172,3 +172,20 @@ fn docker_refuses_a_policy_writable_by_other_accounts() {
         "policy_unavailable"
     );
 }
+
+#[test]
+fn harness_and_forge_use_existing_inventory_without_implicit_controls() {
+    let request = json!({"op":"inventory","node":"east"});
+    for kind in ["harness", "forge"] {
+        let policy = format!(
+            "id='east'\n[[resource]]\nid='entry'\nkind='{kind}'\npath='/not-a-test-product-installation'\n"
+        );
+        let reply = node(&policy, request.clone()).unwrap();
+        let item = &reply["resources"][0];
+        assert_eq!(item["kind"], kind);
+        assert_eq!(item["presence"], "missing");
+        assert_eq!(item["actions"], json!([]));
+        assert!(node(&format!("{policy}control=true\n"), request.clone()).is_none());
+        assert!(node(&format!("{policy}cli='/usr/bin/true'\n"), request.clone()).is_none());
+    }
+}

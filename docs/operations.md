@@ -56,6 +56,8 @@ Start in **Overview** and select a group or machine. Machine coverage counts inc
 
 An unavailable machine has unknown resource and unit states. Inventory, application bindings and Activity can fail independently. Refresh to recheck the affected source. An observation more than one minute old cannot authorize a service action from the console. A reported file describes presence and a TCP result describes connectivity. Verify application readiness in the owning application.
 
+Open **Software** to find the official release and install guide for each released Soulsteads product, filter registered resources by machine or group, and open the existing service controls. The bundled release snapshot is not an installed version or a live upgrade check. Unregistered software is not detected. Manager does not run external install scripts. The Skillstore card opens the existing pinned native Linux install flow; an owner must enroll the target and stage the reviewed artifact first. See [the managed software plan](managed-software.md) for what is still manual.
+
 **Activity** searches and filters the latest 200 receipts by outcome. Older receipts are retained in the database. Each request has a unique ticket. A node accepts one pending request at a time and Manager does not automatically retry it. An **Unknown** receipt has an unresolved effect and may reflect an interrupted Manager process. Open the receipt, inspect the current target and check the owning application before a retry. **Verified** establishes the observed unit state. Resume or verify the exact job through its native application.
 
 ### Check changes before restarting
@@ -321,6 +323,8 @@ printf '%s' '{"op":"inventory","node":"east"}' | "$manager" node manager-state/n
 ```
 
 The installer’s `kind = "manager"` resource is a port-only probe. It accepts no profile path, unit, CLI, action grant or agent links. For other kinds, use the options below.
+
+Upgrade Manager and the target helper before registering `kind = "harness"` or `kind = "forge"`. These kinds use the same file, TCP, and opt-in systemd controls as other registered services; they add no native CLI execution.
 
 Declare one to 128 resources. Use unique short IDs (letters, numbers, dots, underscores, dashes; begin with a letter or number). `agents` are optional logical group IDs, not permissions. Set one or more of:
 

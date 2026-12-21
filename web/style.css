@@ -1376,3 +1376,32 @@ iframe {
     border-color: Highlight;
   }
 }
+
+.software-catalog {
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+}
+.software-card {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.software-card :is(h2, h3, p, ul) {
+  margin: 0;
+}
+.software-card h3 {
+  font-size: 0.9rem;
+}
+.software-card ul {
+  padding-inline-start: 18px;
+}
+.software-card li + li {
+  margin-top: 6px;
+}
+.software-card .software-resource {
+  justify-content: space-between;
+}
+.software-card button {
+  justify-self: start;
+}

@@ -7,13 +7,19 @@
     messaging: "Messaging",
     router: "Model Router",
     gateway: "Gateway",
+    harness: "Agent Harness",
+    forge: "Agent Forge",
     workboard: "Workboard",
     skillstore: "Skillstore",
+    acp: "ACP",
+    computer: "Agent Computer",
+    "chat-connector": "Chat Connector",
+    "skillstore-rust": "Skillstore Rust beta",
     hermes: "Hermes",
     openclaw: "OpenClaw",
   };
   const navSections = {
-    "Inventory": ["Overview", "Agents", "Machines", "Storage", "Containers", "Services", "Applications"],
+    "Inventory": ["Overview", "Agents", "Machines", "Storage", "Containers", "Services", "Software", "Applications"],
     "Runtimes": ["Hermes", "OpenClaw"],
     "Operations": ["Activity", "Vault", "Setup"],
   };
@@ -1922,6 +1928,76 @@
     if (restoreFocus) restoreFocus.focus({ preventScroll: true });
     else if (preserveReading && focused) out.focus({ preventScroll: true });
   }
+  function softwareExternal(label, url) {
+    const link = el("a", label);
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    return link;
+  }
+  function renderSoftware(out, {group, host, kind, q}) {
+    const machines = fleet.filter((m) => (!group || m.group === group) && (!host || m.id === host));
+    const unknown = machines.filter((m) => !m.online);
+    out.append(text("Find official installs and upgrades, and manage services already registered on your machines. Each product installs and runs independently."));
+    out.append(text("Release versions below are a catalog snapshot, not installed versions. Use Latest release to check for newer packages."));
+    if (!available.fleet)
+      out.append(box("warning", text("Host inventory unavailable. Software links are still available.")));
+    else if (unknown.length)
+      out.append(box("warning", text(`Inventory unavailable on ${unknown.length} selected ${unknown.length === 1 ? "machine" : "machines"}. Their software status is unknown.`)));
+    const cards = softwareCatalog.filter((entry) => (!kind || entry.kind === kind) &&
+      [names[entry.kind], entry.repo, entry.summary].join(" ").toLowerCase().includes(q));
+    const list = box("grid software-catalog");
+    for (const entry of cards) {
+      const url = "https://github.com/soulsteads/" + entry.repo;
+      const title = names[entry.kind];
+      const card = box("card software-card", el("h2", title), text(entry.summary),
+        box("row", badge("Catalog " + entry.tag),
+          entry.prerelease
+            ? softwareExternal("Preview release", url + "/releases/tag/" + entry.tag)
+            : softwareExternal("Latest release", url + "/releases/latest"),
+          softwareExternal("Official install guide", url + "#readme")));
+      const records = machines.filter((m) => m.online).flatMap((m) =>
+        m.resources.filter((r) => r.kind === entry.kind).map((r) => ({m, r})));
+      if (entry.kind === "acp" || entry.kind === "computer" ||
+          entry.kind === "chat-connector" || entry.prerelease) {
+        card.append(text("Release reference only. Follow the product guide to install or manage it."));
+        list.append(card);
+        continue;
+      }
+      card.append(el("h3", "Registered on selected machines"));
+      if (!available.fleet || !machines.some((m) => m.online))
+        card.append(text("No current host observations."));
+      else if (!records.length)
+        card.append(text("No registration reported. This does not mean the product is absent."));
+      else {
+        const rows = el("ul");
+        for (const {m, r} of records.slice(0, 6)) {
+          const facts = r.unit ? serviceState(r) : r.presence === "unconfigured" ? "Registered" : "Path " + r.presence;
+          const button = inspectMachineButton(m.id, r.id);
+          const item = el("li");
+          item.append(box("row software-resource", el("span", `${m.id} / ${r.id} · ${facts}`), button));
+          rows.append(item);
+        }
+        card.append(rows);
+        if (records.length > 6)
+          card.append(btn("See all registrations", () => {
+            navigate("Overview", () => { $("product").value = entry.kind; $("finding").value = ""; $("query").value = ""; });
+            focusContent();
+          }, "inspect"));
+      }
+      if (entry.kind === "skillstore") {
+        const selected = machines.find((m) => m.id === host && m.online);
+        card.append(btn("Open managed Skillstore install", () => {
+          navigate("Setup", () => { setupDefaults = { skillstore: { node: selected?.id || "" } }; });
+          focusContent();
+        }, "inspect"));
+        card.append(text("Requires a host owner to approve a pinned native Linux artifact."));
+      }
+      list.append(card);
+    }
+    if (cards.length) out.append(list);
+    else out.append(text("No matching Soulsteads products. Clear the search or product filter."));
+  }
   function render(preserveReading = false) {
     if ($("shell").hidden) return;
     for (const b of document.querySelectorAll("nav button"))
@@ -2007,6 +2083,10 @@
         $("view-vault").hidden = false;
         vault?.show();
       }
+      return;
+    }
+    if (tab === "Software") {
+      renderSoftware(out, {group, host, kind, q});
       return;
     }
     if (tab === "Setup") {
@@ -2326,6 +2406,7 @@
     Containers: "M12 3l9 4.5v9L12 21l-9-4.5v-9zM3 7.5l9 4.5 9-4.5M12 12v9M7.5 5.25l9 4.5",
     Services: "M3 12h4l3-7 4 14 3-7h4",
     Applications: "M3 4h18v16H3zM3 8h18M6 6h1",
+    Software: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
     Hermes: "M3 5h7l3 4h8v10H3zM8 14h8",
     OpenClaw: "M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10",
     Activity: "M7 3h13v18H7zM4 6v12M10 8h7M10 12h7M10 16h5",
