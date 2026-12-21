@@ -1,5 +1,5 @@
 "use strict";
-// Stable release snapshot, verified against the nine official GitHub Releases.
+// Release snapshot of twelve stable products and the separate Skillstore Rust preview.
 // This is reference information, not an installed version, a package source or upgrade authority.
 const softwareCatalog = [
   {
@@ -55,5 +55,30 @@ const softwareCatalog = [
     "repo": "soulsteads-agent-manager",
     "tag": "v0.2.0",
     "summary": "See and manage registered agents and services across machines."
+  },
+  {
+    "kind": "acp",
+    "repo": "soulsteads-acp",
+    "tag": "v0.2.0",
+    "summary": "Connect agent clients and servers over ACP."
+  },
+  {
+    "kind": "computer",
+    "repo": "soulsteads-agent-computer",
+    "tag": "v0.2.0",
+    "summary": "Run agent workloads in isolated workspaces."
+  },
+  {
+    "kind": "chat-connector",
+    "repo": "soulsteads-chat-connector",
+    "tag": "v0.2.0",
+    "summary": "Build chat integrations with the standalone connector SDK."
+  },
+  {
+    "kind": "skillstore-rust",
+    "repo": "soulsteads-agent-skillstore",
+    "tag": "rust-v0.2.0-beta.1",
+    "prerelease": true,
+    "summary": "Try the separate native Skillstore beta and its private registry."
   }
 ];

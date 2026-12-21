@@ -11,7 +11,7 @@ The **Software** view shows official releases, installation guides, and the reso
 | Install Skillstore | Open the managed native Linux installer. The host owner must approve and stage the exact supported artifact; Manager previews the install before confirming it. This is not a general installer for the stable Python package. |
 | Upgrade any other product | Use the product’s own package tools and upgrade instructions. The catalog does not execute or automate the upgrade. |
 
-The catalog works without contacting GitHub in the background. Its included release versions are reference snapshots of published non-prerelease releases. The **Latest release** link is the authoritative starting point for checking current versions and assets. Read release notes and prerequisites before changing a host.
+The catalog works without contacting GitHub in the background. Its release snapshots cover twelve stable products and the separate Skillstore Rust preview. ACP, Agent Computer, Chat Connector, and the Skillstore preview are release references without Manager enrollment or install controls. The **Latest release** link is the authoritative starting point for checking current stable versions and assets. The Rust preview links to its exact preview tag. Read release notes and prerequisites before changing a host.
 
 ## Approach for managed upgrades
 
