@@ -17,6 +17,7 @@ pub(crate) enum NativeProduct {
     Gateway,
     Forge,
     Computer,
+    Acp,
 }
 
 impl NativeProduct {
@@ -25,7 +26,7 @@ impl NativeProduct {
             Self::Messaging => "v0.7.0",
             Self::Workboard => "v0.5.0",
             Self::Router | Self::Forge => "v0.4.0",
-            Self::Harness | Self::Gateway | Self::Computer => "v0.2.0",
+            Self::Harness | Self::Gateway | Self::Computer | Self::Acp => "v0.2.0",
         }
     }
 
@@ -39,6 +40,7 @@ impl NativeProduct {
             Self::Gateway => "soulsteads-agent-gateway-v0.2.0",
             Self::Forge => "soulsteads-agent-forge-v0.4.0",
             Self::Computer => "soulsteads-agent-computer-v0.2.0",
+            Self::Acp => "soulsteads-acp-v0.2.0",
         }
     }
 
@@ -52,6 +54,7 @@ impl NativeProduct {
             Self::Gateway => "soulsteads-agent-gateway",
             Self::Forge => "soulsteads-forge",
             Self::Computer => "agent-computer",
+            Self::Acp => "soulsteads-acp",
         }
     }
 
@@ -60,7 +63,12 @@ impl NativeProduct {
         match self {
             Self::Router => 34,
             Self::Gateway => 38,
-            Self::Messaging | Self::Workboard | Self::Harness | Self::Forge | Self::Computer => 39,
+            Self::Messaging
+            | Self::Workboard
+            | Self::Harness
+            | Self::Forge
+            | Self::Computer
+            | Self::Acp => 39,
         }
     }
 }
@@ -191,6 +199,23 @@ const COMPUTER_AARCH64: Release = Release {
     member: "agent-computer",
 };
 
+const ACP_X86_64: Release = Release {
+    product: NativeProduct::Acp,
+    asset: "soulsteads-acp-v0.2.0-linux-x86_64.tar.gz",
+    sha256: "eb35b54caa87f4a6de20dd4b98d76005c537c0892310abfba570696248dc92ed",
+    bytes: 3_813_888,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-acp-linux-x86_64/soulsteads-acp",
+};
+const ACP_AARCH64: Release = Release {
+    product: NativeProduct::Acp,
+    asset: "soulsteads-acp-v0.2.0-linux-aarch64.tar.gz",
+    sha256: "8286ad3ef84593d1940514c505c79eb45a021c265d29edccf02ab096a7883ab7",
+    bytes: 3_668_637,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-acp-linux-aarch64/soulsteads-acp",
+};
+
 fn target(product: NativeProduct) -> Result<Release> {
     ensure!(
         std::env::consts::OS == "linux",
@@ -212,6 +237,8 @@ fn target(product: NativeProduct) -> Result<Release> {
         (Forge, "aarch64") => Ok(FORGE_AARCH64),
         (Computer, "x86_64") => Ok(COMPUTER_X86_64),
         (Computer, "aarch64") => Ok(COMPUTER_AARCH64),
+        (Acp, "x86_64") => Ok(ACP_X86_64),
+        (Acp, "aarch64") => Ok(ACP_AARCH64),
         _ => anyhow::bail!("unsupported host architecture for native archive preflight"),
     }
 }
@@ -934,6 +961,7 @@ mod local {
                 GATEWAY_X86_64,
                 FORGE_X86_64,
                 COMPUTER_X86_64,
+                ACP_X86_64,
             ] {
                 let other = commit_fixture(release, b"other product binary")?;
                 assert_ne!(other.install_directory, receipt.install_directory);
