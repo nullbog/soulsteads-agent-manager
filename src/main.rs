@@ -5,6 +5,7 @@ mod hermes;
 mod hermes_plugins;
 mod hermes_skillstore_plugin;
 mod journal;
+mod messaging_artifact;
 mod node;
 mod owner;
 mod policy_edit;
@@ -75,6 +76,17 @@ enum Command {
         #[command(flatten)]
         edit: policy_edit::Edit,
     },
+    /// Verify an official local Messaging archive without unpacking, executing, or activating it.
+    InspectMessagingArtifact { archive: PathBuf },
+    /// Install a reviewed local Messaging archive into an unused private directory; do not start it.
+    InstallMessagingArtifact {
+        archive: PathBuf,
+        /// Existing canonical private directory owned by the host owner.
+        root: PathBuf,
+        /// Explicit reviewed release, currently v0.7.0.
+        #[arg(long)]
+        confirm_release: String,
+    },
     /// Check the console configuration and local policies offline, without contacting SSH nodes.
     #[command(alias = "check-fleet")]
     CheckInventory {
@@ -119,6 +131,26 @@ async fn main() -> Result<()> {
             cli,
         } => recovery::restore(&archive, &home, &sha256, &cli)?,
         Command::CheckInventory { root, port } => web::check_fleet(root, port)?,
+        Command::InspectMessagingArtifact { archive } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&messaging_artifact::inspect(&archive)?)?
+            );
+        }
+        Command::InstallMessagingArtifact {
+            archive,
+            root,
+            confirm_release,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&messaging_artifact::install(
+                    &archive,
+                    &root,
+                    &confirm_release,
+                )?)?
+            );
+        }
         Command::CheckPolicy { node, config } => {
             let ids = node::policy_ids(&config, &node)?;
             println!(
