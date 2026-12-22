@@ -30,6 +30,7 @@ struct Policy {
     #[serde(default)]
     hermes_root: Vec<Root>,
     skillstore_install: Option<InstallPolicy>,
+    messaging_install_observation: Option<crate::messaging_artifact::ObservationPolicy>,
     #[serde(default)]
     hermes_skillstore_plugin: Vec<crate::hermes_skillstore_plugin::Enrollment>,
     #[serde(default)]
@@ -630,6 +631,9 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
     if let Some(install) = &policy.skillstore_install {
         skillstore_install::validate(install)?;
     }
+    if let Some(observation) = &policy.messaging_install_observation {
+        observation.validate()?;
+    }
     let mut ids = HashSet::new();
     let mut units = HashSet::new();
     for r in &policy.resource {
@@ -719,6 +723,21 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Local Manager caller only; intentionally not part of the node RPC enum.
+pub(crate) fn messaging_install_status(
+    file: &Path,
+    node: &str,
+) -> Result<crate::messaging_artifact::Status> {
+    use crate::messaging_artifact::{Observation, Status};
+    crate::policy_edit::with_install_policy(file, false, |text| {
+        let policy = parse_policy(text, node)?;
+        Ok(match policy.messaging_install_observation.as_ref() {
+            Some(grant) => crate::messaging_artifact::observe(grant),
+            None => Status::new(Observation::NotEnrolled, None),
+        })
+    })
 }
 
 pub(crate) fn skillstore_install(

@@ -58,12 +58,33 @@ binary, touches your existing Messaging configuration, installs a user service,
 or obtains any credentials. Runtime health and service activation remain
 separate, unverified steps. This is not an upgrade path.
 
+### Observe the selected local install in Manager
+
+A host owner can enroll those exact paths in the private node policy using a
+separate observation grant. Keep the archive outside the private installation
+parent. For example, adapt these absolute paths to the local user's actual
+directories:
+
+```toml
+[messaging_install_observation]
+inspect = true
+archive = "/home/owner/downloads/soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz"
+root = "/home/owner/messaging-install"
+```
+
+From **Software**, select that local machine and click **Check local Messaging
+install**. Manager shows whether the pinned archive verifies or the installed
+binary matches its recorded receipt. A matching receipt is not independent
+runtime or provenance verification. Existing installations without a matching
+receipt remain unverified. The UI cannot supply or change the paths, initiate
+an installation, or forward this observation over SSH. The local owner can
+perform the reviewed CLI installation above, then check the result again.
+
 This is a local native install milestone for [#33](https://github.com/soulsteads/soulsteads-agent-manager/issues/33),
-not the complete managed web UI installation. Explicit machine-policy install
-grants, preview/confirm/receipt through the browser, native Workspace setup,
-configuration and independent readiness checks, and separately authorized
-user-service activation remain follow-up work. No web or SSH installation is
-enabled by this command.
+not the complete managed web UI installation. A distinct machine-policy
+**install** grant, authenticated one-use confirmation through the browser,
+native Workspace setup, configuration and independent readiness checks, and
+separately authorized user-service activation remain follow-up work.
 
 ## Approach for managed upgrades
 

@@ -70,6 +70,36 @@ struct InstallConfirmation {
     ticket: uuid::Uuid,
 }
 
+async fn messaging_install_status(
+    State(app): State<App>,
+    axum::extract::Path(node): axum::extract::Path<String>,
+) -> Result<Json<crate::messaging_artifact::Status>, Code> {
+    let machine = app
+        .fleet
+        .machine
+        .iter()
+        .find(|m| m.id == node)
+        .ok_or(Code::NOT_FOUND)?;
+    // The observation grant is intentionally never forwarded over SSH.
+    if machine.ssh.is_some() || machine.vault_ssh.is_some() {
+        return Err(Code::FORBIDDEN);
+    }
+    let policy = machine.local.clone().ok_or(Code::FORBIDDEN)?;
+    let permit = app
+        .install_readers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::node::messaging_install_status(&policy, &node)
+    })
+    .await
+    .map_err(storage_error)?
+    .map(Json)
+    .map_err(node_error)
+}
+
 async fn install_status(
     State(app): State<App>,
     Extension(session): Extension<VaultSession>,
@@ -962,6 +992,10 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         .route(
             "/api/skillstore-install/{node}/receipts/{ticket}",
             get(install_readback),
+        )
+        .route(
+            "/api/messaging-install/{node}",
+            get(messaging_install_status),
         )
         .route("/api/act", axum::routing::post(act))
         .route("/api/history", get(history))

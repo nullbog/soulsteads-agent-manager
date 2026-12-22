@@ -2476,6 +2476,44 @@
             focusContent();
           }, "inspect"));
       }
+      if (entry.kind === "messaging") {
+        const target = host ? machines.find((m) => m.id === host) : null;
+        const status = text("Select an available local machine to inspect its owner's staged Messaging install.");
+        status.setAttribute("aria-live", "polite");
+        const inspect = btn("Check local Messaging install", async () => {
+          if (!target || target.transport !== "local" || target.vault_ssh || !target.online) return;
+          const ownerSession = session;
+          inspect.disabled = true;
+          status.textContent = "Checking the selected machine…";
+          try {
+            const result = await api(`messaging-install/${encodeURIComponent(target.id)}`);
+            if (!status.isConnected || session !== ownerSession || $("machine").value !== target.id) return;
+            const descriptions = {
+              not_enrolled: "No host-owner install observation grant. Ask the local owner to enroll a staged archive.",
+              unavailable: "The local Messaging installation status is unavailable.",
+              archive_rejected: "The staged archive is missing, unsupported, or differs from the reviewed release.",
+              archive_verified: "Staged archive verified for v0.7.0. Installation still requires the local owner's explicit confirmation.",
+              receipt_matches: "Installed binary matches its recorded receipt. Runtime and service health remain unverified.",
+              existing_unverified: "A versioned destination exists but does not match a valid receipt. Review it locally before any install.",
+            };
+            status.textContent = descriptions[result.outcome] || descriptions.unavailable;
+            if (result.outcome === "archive_verified" && /^[a-f0-9]{64}$/.test(result.archive_sha256 || ""))
+              status.append(" SHA-256: ", el("code", result.archive_sha256));
+          } catch (error) {
+            if (!status.isConnected || session !== ownerSession || $("machine").value !== target.id) return;
+            if (error.message === "401") {
+              logout(authMode === "account" ? "Your session ended. Sign in again." : "Access key not accepted.");
+              return;
+            }
+            status.textContent = "The selected machine did not return an install observation.";
+          } finally {
+            if (status.isConnected && session === ownerSession && $("machine").value === target.id)
+              inspect.disabled = false;
+          }
+        }, "inspect");
+        inspect.disabled = !target?.online || target.transport !== "local" || Boolean(target.vault_ssh);
+        card.append(inspect, status);
+      }
       if (entry.kind === "skillstore") {
         const target = host ? machines.find((m) => m.id === host) : null;
         const openInstall = btn("Open managed Skillstore install", () => {

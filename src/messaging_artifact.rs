@@ -3,12 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
 #[derive(Clone, Copy)]
 struct Release {
@@ -110,16 +105,92 @@ fn read_verified(archive: &Path, release: Release) -> Result<(Inspection, Vec<u8
         sha256 == release.sha256,
         "archive checksum differs from reviewed release"
     );
-    Ok((Inspection {
-        release: "v0.7.0",
-        asset: release.asset,
-        sha256,
-        bytes: total,
-        archive_verified: true,
-        runtime_checked: false,
-        installed: false,
-        service_started: false,
-    }, data))
+    Ok((
+        Inspection {
+            release: "v0.7.0",
+            asset: release.asset,
+            sha256,
+            bytes: total,
+            archive_verified: true,
+            runtime_checked: false,
+            installed: false,
+            service_started: false,
+        },
+        data,
+    ))
+}
+
+/// Host-owner enrollment used only for local observation in the Manager UI.
+/// The grant does not allow install confirmation or service control.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObservationPolicy {
+    archive: std::path::PathBuf,
+    root: std::path::PathBuf,
+    inspect: bool,
+}
+
+impl ObservationPolicy {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.inspect
+                && self.archive.is_absolute()
+                && self.root.is_absolute()
+                && !self.archive.starts_with(&self.root)
+                && !self.root.starts_with(&self.archive),
+            "Messaging install observation requires an explicit grant and separate absolute paths"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Observation {
+    NotEnrolled,
+    Unavailable,
+    #[cfg(target_os = "linux")]
+    ArchiveRejected,
+    #[cfg(target_os = "linux")]
+    ArchiveVerified,
+    #[cfg(target_os = "linux")]
+    ReceiptMatches,
+    #[cfg(target_os = "linux")]
+    ExistingUnverified,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Status {
+    pub outcome: Observation,
+    pub release: &'static str,
+    pub archive_sha256: Option<&'static str>,
+    pub runtime_checked: bool,
+}
+
+impl Status {
+    pub(crate) fn new(outcome: Observation, archive_sha256: Option<&'static str>) -> Self {
+        Self {
+            outcome,
+            release: "v0.7.0",
+            archive_sha256,
+            runtime_checked: false,
+        }
+    }
+}
+
+pub(crate) fn observe(policy: &ObservationPolicy) -> Status {
+    let Ok(release) = target() else {
+        return Status::new(Observation::Unavailable, None);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        local::observe(policy, release)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (policy, release);
+        Status::new(Observation::Unavailable, None)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -136,7 +207,10 @@ pub struct InstallReceipt {
 }
 
 pub fn install(archive: &Path, root: &Path, confirm_release: &str) -> Result<InstallReceipt> {
-    ensure!(confirm_release == "v0.7.0", "review the archive and confirm v0.7.0");
+    ensure!(
+        confirm_release == "v0.7.0",
+        "review the archive and confirm v0.7.0"
+    );
     #[cfg(target_os = "linux")]
     {
         local::install(archive, root)
@@ -165,25 +239,123 @@ mod local {
     const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
     pub(super) fn install(archive: &Path, root: &Path) -> Result<InstallReceipt> {
-        ensure!(crate::policy_edit::owner_uid() != 0, "run as the host owner, not root");
-        ensure!(root.is_absolute() && fs::canonicalize(root)? == root,
-            "choose an existing canonical absolute install parent (no symlinks)");
+        ensure!(
+            crate::policy_edit::owner_uid() != 0,
+            "run as the host owner, not root"
+        );
+        ensure!(
+            root.is_absolute() && fs::canonicalize(root)? == root,
+            "choose an existing canonical absolute install parent (no symlinks)"
+        );
         crate::owner::private_root(root)?;
         let release = target()?;
         check_glibc()?;
-        let root_file = OpenOptions::new().read(true)
+        let root_file = OpenOptions::new()
+            .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(root)?;
         let parent = root_file.metadata()?;
-        ensure!(parent.uid() == crate::policy_edit::owner_uid() && parent.mode() & 0o077 == 0,
-            "use an owned private install parent (0700)");
+        ensure!(
+            parent.uid() == crate::policy_edit::owner_uid() && parent.mode() & 0o077 == 0,
+            "use an owned private install parent (0700)"
+        );
         let (inspection, data) = read_verified(archive, release)?;
-        let stage = tempfile::Builder::new().prefix(".messaging-install-").tempdir_in(root)?;
-        ensure!(same_directory(root, &parent)?, "install parent changed; no installation published");
-        let mut binary = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+        let stage = tempfile::Builder::new()
+            .prefix(".messaging-install-")
+            .tempdir_in(root)?;
+        ensure!(
+            same_directory(root, &parent)?,
+            "install parent changed; no installation published"
+        );
+        let mut binary = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
             .open(stage.path().join(BINARY))?;
         extract_member(&data, release.member, &mut binary)?;
         commit(root, &root_file, &parent, stage, binary, &inspection.sha256)
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoredReceipt {
+        release: String,
+        archive_sha256: String,
+        binary_sha256: String,
+        binary_bytes: u64,
+        install_directory: std::path::PathBuf,
+        archive_verified: bool,
+        installed: bool,
+        runtime_checked: bool,
+        service_started: bool,
+    }
+
+    pub(super) fn observe(policy: &ObservationPolicy, release: Release) -> Status {
+        if policy.validate().is_err()
+            || fs::canonicalize(&policy.root).ok().as_deref() != Some(policy.root.as_path())
+            || crate::owner::private_root(&policy.root).is_err()
+        {
+            return Status::new(Observation::Unavailable, None);
+        }
+        let installed = policy.root.join(DIRECTORY);
+        match fs::symlink_metadata(&installed) {
+            Ok(_) => {
+                // Receipt matching is distinct from proving package provenance
+                // or runtime health. A local install may predate Manager.
+                let outcome = if receipt_matches(&installed, release).unwrap_or(false) {
+                    Observation::ReceiptMatches
+                } else {
+                    Observation::ExistingUnverified
+                };
+                Status::new(outcome, None)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if fs::canonicalize(&policy.archive).ok().as_deref()
+                    != Some(policy.archive.as_path())
+                    || inspect_expected(&policy.archive, release).is_err()
+                {
+                    Status::new(Observation::ArchiveRejected, None)
+                } else {
+                    Status::new(Observation::ArchiveVerified, Some(release.sha256))
+                }
+            }
+            Err(_) => Status::new(Observation::Unavailable, None),
+        }
+    }
+
+    fn receipt_matches(installed: &Path, release: Release) -> Result<bool> {
+        crate::owner::private_root(installed)?;
+        let open = |name: &str, mode: u32| -> Result<File> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(installed.join(name))?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file()
+                    && meta.uid() == crate::policy_edit::owner_uid()
+                    && meta.mode() & 0o777 == mode
+                    && meta.nlink() == 1,
+                "not a private installation file"
+            );
+            Ok(file)
+        };
+        let receipt = open(RECEIPT, 0o600)?;
+        ensure!(receipt.metadata()?.len() <= 4096, "receipt too large");
+        let stored: StoredReceipt = serde_json::from_reader(receipt.take(4097))?;
+        ensure!(
+            stored.release == "v0.7.0"
+                && stored.archive_sha256 == release.sha256
+                && stored.install_directory == installed
+                && stored.archive_verified
+                && stored.installed
+                && !stored.runtime_checked
+                && !stored.service_started,
+            "wrong installation receipt"
+        );
+        let mut binary = open(BINARY, 0o700)?;
+        Ok(binary_digest(&mut binary)? == (stored.binary_sha256, stored.binary_bytes))
     }
 
     fn check_glibc() -> Result<()> {
@@ -193,7 +365,9 @@ mod local {
             .output()
             .context("check required glibc version")?;
         let version = std::str::from_utf8(&output.stdout)?
-            .trim().strip_prefix("glibc ").context("unable to identify glibc")?;
+            .trim()
+            .strip_prefix("glibc ")
+            .context("unable to identify glibc")?;
         let (major, minor) = version.split_once('.').context("invalid glibc version")?;
         let major: u32 = major.parse()?;
         let minor: u32 = minor.parse()?;
@@ -206,8 +380,11 @@ mod local {
 
     fn same_directory(path: &Path, previous: &fs::Metadata) -> Result<bool> {
         let current = fs::symlink_metadata(path)?;
-        Ok(current.is_dir() && current.dev() == previous.dev() && current.ino() == previous.ino()
-            && current.uid() == previous.uid() && current.mode() & 0o077 == 0)
+        Ok(current.is_dir()
+            && current.dev() == previous.dev()
+            && current.ino() == previous.ino()
+            && current.uid() == previous.uid()
+            && current.mode() & 0o077 == 0)
     }
 
     // The input is a private copy of the exact pinned archive bytes. Never
@@ -218,10 +395,19 @@ mod local {
         input.seek(SeekFrom::Start(0))?;
         let mut child = Command::new("/usr/bin/tar")
             .args(["-xOzf", "-", "--", member])
-            .env_clear().env("PATH", "/usr/bin:/bin").env("LC_ALL", "C")
-            .stdin(Stdio::from(input)).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().context("start system tar for official Messaging archive")?;
-        let mut stdout = child.stdout.take().context("read archive member")?.take(MAX_BINARY + 1);
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start system tar for official Messaging archive")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("read archive member")?
+            .take(MAX_BINARY + 1);
         let copied = io::copy(&mut stdout, output);
         drop(stdout);
         if !matches!(copied, Ok(size) if size > 0 && size <= MAX_BINARY) {
@@ -229,7 +415,10 @@ mod local {
             let _ = child.wait();
             anyhow::bail!("archive member is empty, too large, or could not be read");
         }
-        ensure!(child.wait()?.success(), "expected Messaging archive member could not be extracted");
+        ensure!(
+            child.wait()?.success(),
+            "expected Messaging archive member could not be extracted"
+        );
         Ok(())
     }
 
@@ -241,7 +430,9 @@ mod local {
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = reader.read(&mut buf)?;
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             total += n as u64;
             hasher.update(&buf[..n]);
         }
@@ -249,9 +440,18 @@ mod local {
         Ok((format!("{:x}", hasher.finalize()), total))
     }
 
-    fn commit(root: &Path, root_file: &File, parent: &fs::Metadata,
-        stage: tempfile::TempDir, mut binary: File, archive_sha256: &str) -> Result<InstallReceipt> {
+    fn commit(
+        root: &Path,
+        root_file: &File,
+        parent: &fs::Metadata,
+        stage: tempfile::TempDir,
+        mut binary: File,
+        archive_sha256: &str,
+    ) -> Result<InstallReceipt> {
         let (binary_sha256, binary_bytes) = binary_digest(&mut binary)?;
+        // tempfile directory mode can depend on the caller's umask. Keep the
+        // published version directory private as well as its parent and files.
+        fs::set_permissions(stage.path(), Permissions::from_mode(0o700))?;
         binary.set_permissions(Permissions::from_mode(0o700))?;
         binary.sync_all()?;
         let receipt = InstallReceipt {
@@ -265,48 +465,79 @@ mod local {
             runtime_checked: false,
             service_started: false,
         };
-        let mut report = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        let mut report = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
             .open(stage.path().join(RECEIPT))?;
         let mut receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
         receipt_bytes.push(b'\n');
         report.write_all(&receipt_bytes)?;
         report.sync_all()?;
         File::open(stage.path())?.sync_all()?;
-        ensure!(same_directory(root, parent)?, "install parent changed; no installation published");
-        let stage_name = stage.path().file_name().context("missing staging directory name")?;
+        ensure!(
+            same_directory(root, parent)?,
+            "install parent changed; no installation published"
+        );
+        let stage_name = stage
+            .path()
+            .file_name()
+            .context("missing staging directory name")?;
         // Publish binary and receipt together. Never replace an existing
         // destination, even if it appeared after inspection.
-        at::renameat_with(root_file, stage_name, root_file, DIRECTORY, RenameFlags::NOREPLACE)
-            .context("install not published; destination may already exist")?;
+        at::renameat_with(
+            root_file,
+            stage_name,
+            root_file,
+            DIRECTORY,
+            RenameFlags::NOREPLACE,
+        )
+        .context("install not published; destination may already exist")?;
         // From this point onward, an error must be treated as an uncertain
         // receipt; do not retry into that directory or remove it automatically.
-        root_file.sync_all().context("installation published; inspect receipt before retrying")?;
-        ensure!(same_directory(root, parent)?, "installation published; install parent changed, inspect receipt");
-        let mut readback = OpenOptions::new().read(true)
+        root_file
+            .sync_all()
+            .context("installation published; inspect receipt before retrying")?;
+        ensure!(
+            same_directory(root, parent)?,
+            "installation published; install parent changed, inspect receipt"
+        );
+        let mut readback = OpenOptions::new()
+            .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(receipt.install_directory.join(BINARY))
             .context("installation published; inspect receipt before retrying")?;
         let metadata = readback.metadata()?;
         ensure!(
-            metadata.is_file() && metadata.uid() == parent.uid() && metadata.mode() & 0o777 == 0o700,
+            metadata.is_file()
+                && metadata.uid() == parent.uid()
+                && metadata.mode() & 0o777 == 0o700,
             "installation published; binary ownership or permissions changed"
         );
         ensure!(
             binary_digest(&mut readback)? == (receipt.binary_sha256.clone(), receipt.binary_bytes),
             "installation published; readback differs from receipt"
         );
-        let report = OpenOptions::new().read(true)
+        let report = OpenOptions::new()
+            .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(receipt.install_directory.join(RECEIPT))
             .context("installation published; inspect receipt before retrying")?;
         let metadata = report.metadata()?;
         ensure!(
-            metadata.is_file() && metadata.uid() == parent.uid() && metadata.mode() & 0o777 == 0o600,
+            metadata.is_file()
+                && metadata.uid() == parent.uid()
+                && metadata.mode() & 0o777 == 0o600,
             "installation published; receipt ownership or permissions changed"
         );
         let mut actual = Vec::new();
-        report.take(receipt_bytes.len() as u64 + 1).read_to_end(&mut actual)?;
-        ensure!(actual == receipt_bytes, "installation published; receipt readback differs");
+        report
+            .take(receipt_bytes.len() as u64 + 1)
+            .read_to_end(&mut actual)?;
+        ensure!(
+            actual == receipt_bytes,
+            "installation published; receipt readback differs"
+        );
         Ok(receipt)
     }
 
@@ -323,7 +554,8 @@ mod local {
             let archive = Command::new("/usr/bin/tar")
                 .args(["-czf", "-", "fixture"])
                 .current_dir(root.path())
-                .env_clear().env("PATH", "/usr/bin:/bin")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
                 .output()?;
             ensure!(archive.status.success(), "fixture archive creation failed");
             let mut out = tempfile::tempfile()?;
@@ -332,7 +564,14 @@ mod local {
             let mut bytes = Vec::new();
             out.read_to_end(&mut bytes)?;
             assert_eq!(bytes, b"binary");
-            assert!(extract_member(&archive.stdout, "fixture/missing", &mut tempfile::tempfile()?).is_err());
+            assert!(
+                extract_member(
+                    &archive.stdout,
+                    "fixture/missing",
+                    &mut tempfile::tempfile()?
+                )
+                .is_err()
+            );
             Ok(())
         }
 
@@ -344,19 +583,42 @@ mod local {
             let parent = root_file.metadata()?;
             let commit_fixture = |bytes: &[u8]| -> Result<InstallReceipt> {
                 let stage = tempfile::tempdir_in(root.path())?;
-                let mut binary = OpenOptions::new().read(true).write(true).create_new(true)
-                    .mode(0o600).open(stage.path().join(BINARY))?;
+                let mut binary = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(stage.path().join(BINARY))?;
                 binary.write_all(bytes)?;
-                commit(root.path(), &root_file, &parent, stage, binary, "fixture")
+                commit(
+                    root.path(),
+                    &root_file,
+                    &parent,
+                    stage,
+                    binary,
+                    X86_64.sha256,
+                )
             };
             let receipt = commit_fixture(b"test binary")?;
             assert!(!receipt.runtime_checked);
             assert!(!receipt.service_started);
-            assert_eq!(fs::read(receipt.install_directory.join(BINARY))?, b"test binary");
+            assert_eq!(
+                fs::read(receipt.install_directory.join(BINARY))?,
+                b"test binary"
+            );
             let receipt_before = fs::read(receipt.install_directory.join(RECEIPT))?;
+            assert!(receipt_matches(&receipt.install_directory, X86_64)?);
             assert!(commit_fixture(b"different binary").is_err());
-            assert_eq!(fs::read(receipt.install_directory.join(BINARY))?, b"test binary");
-            assert_eq!(fs::read(receipt.install_directory.join(RECEIPT))?, receipt_before);
+            assert_eq!(
+                fs::read(receipt.install_directory.join(BINARY))?,
+                b"test binary"
+            );
+            assert_eq!(
+                fs::read(receipt.install_directory.join(RECEIPT))?,
+                receipt_before
+            );
+            fs::write(receipt.install_directory.join(BINARY), b"tampered")?;
+            assert!(!receipt_matches(&receipt.install_directory, X86_64)?);
             Ok(())
         }
     }

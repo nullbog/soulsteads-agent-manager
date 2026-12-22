@@ -212,9 +212,7 @@ fn inspect_messaging_artifact_rejects_bad_bytes_and_fifo_without_installing() {
     let reply = check_with("inspect-messaging-artifact", &asset, None);
     assert!(!reply.status.success());
     assert!(reply.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&reply.stderr).contains("archive must be a regular file")
-    );
+    assert!(String::from_utf8_lossy(&reply.stderr).contains("archive must be a regular file"));
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
