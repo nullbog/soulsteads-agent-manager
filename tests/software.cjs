@@ -4,7 +4,7 @@ const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { createInterface } = require("node:readline");
 const { randomBytes } = require("node:crypto");
-const { mkdtempSync, writeFileSync, rmSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, writeFileSync, rmSync, readdirSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const assert = require("node:assert/strict");
@@ -25,7 +25,12 @@ id='forge-east'
 kind='forge'
 path='${join(root, "absent")}'
 `);
+  mkdirSync(join(root, "messaging-install"), { mode: 0o700 });
   write("west.toml", `id='west'
+[messaging_install_observation]
+inspect=true
+archive='${join(root, "missing-archive.tar.gz")}'
+root='${join(root, "messaging-install")}'
 [[resource]]
 id='forge-west'
 kind='forge'
@@ -53,6 +58,10 @@ local='${join(root, "offline.toml")}'
       once(createInterface({ input: manager.stdout }), "line"),
       once(manager, "exit").then(([code]) => { throw Error(`Manager exited: ${code}`); }),
     ]);
+    const endpoint = url + "/api/messaging-install/west";
+    assert.equal((await fetch(endpoint)).status, 401);
+    assert.equal((await fetch(endpoint, { headers: { Authorization: "Bearer " + key },
+      method: "POST", body: "{}" })).status, 405);
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || undefined });
     for (const width of [1280, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 850 } });
@@ -92,6 +101,13 @@ local='${join(root, "offline.toml")}'
       await page.getByText("west / forge-west · Path present", { exact: true }).waitFor();
       assert.equal(await page.getByText("east / harness-local", { exact: false }).count(), 0);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      const inspectMessaging = page.getByRole("button", { name: "Check local Messaging install" });
+      await inspectMessaging.click();
+      const expected = process.platform === "linux" && ["x64", "arm64"].includes(process.arch)
+        ? "The staged archive is missing, unsupported, or differs from the reviewed release."
+        : "The local Messaging installation status is unavailable.";
+      await page.getByText(expected, { exact: true }).waitFor();
+      assert.deepEqual(readdirSync(join(root, "messaging-install")), []);
       await page.getByRole("button", { name: "Open managed Skillstore install" }).click();
       await page.getByRole("heading", { name: "Install Skillstore", exact: true }).waitFor();
       assert.equal(await page.getByLabel("Skillstore machine").inputValue(), "west");
@@ -109,6 +125,7 @@ local='${join(root, "offline.toml")}'
       await page.getByText("Reconnect the selected machine before reviewing an install.").waitFor();
       assert.equal(await page.getByLabel("Machine", { exact: true }).inputValue(), "west");
       assert.equal(await page.getByRole("button", { name: "Open managed Skillstore install" }).isEnabled(), false);
+      assert.equal(await page.getByRole("button", { name: "Check local Messaging install" }).isEnabled(), false);
       assert.deepEqual(writes, []);
       assert.deepEqual(external, []);
       assert.deepEqual(errors, []);
