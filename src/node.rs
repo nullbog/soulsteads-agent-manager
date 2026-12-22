@@ -32,6 +32,11 @@ struct Policy {
     skillstore_install: Option<InstallPolicy>,
     messaging_install_observation: Option<crate::messaging_artifact::ObservationPolicy>,
     #[serde(default)]
+    native_install: std::collections::HashMap<
+        crate::messaging_artifact::NativeProduct,
+        crate::messaging_artifact::ObservationPolicy,
+    >,
+    #[serde(default)]
     hermes_skillstore_plugin: Vec<crate::hermes_skillstore_plugin::Enrollment>,
     #[serde(default)]
     skillstore_backup: Vec<skillstore_backup::Enrollment>,
@@ -634,6 +639,13 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
     if let Some(observation) = &policy.messaging_install_observation {
         observation.validate()?;
     }
+    for (product, grant) in &policy.native_install {
+        ensure!(
+            *product != crate::messaging_artifact::NativeProduct::Messaging,
+            "use the existing messaging_install_observation grant for Messaging"
+        );
+        grant.validate()?;
+    }
     let mut ids = HashSet::new();
     let mut units = HashSet::new();
     for r in &policy.resource {
@@ -726,59 +738,73 @@ fn validate(policy: &Policy, node: &str) -> Result<()> {
 }
 
 /// Local Manager caller only; intentionally not part of the node RPC enum.
-pub(crate) fn messaging_install_status(
+fn native_grant(
+    policy: &Policy,
+    product: crate::messaging_artifact::NativeProduct,
+) -> Option<&crate::messaging_artifact::ObservationPolicy> {
+    use crate::messaging_artifact::NativeProduct;
+    if product == NativeProduct::Messaging {
+        policy.messaging_install_observation.as_ref()
+    } else {
+        policy.native_install.get(&product)
+    }
+}
+
+pub(crate) fn native_install_status(
     file: &Path,
     node: &str,
+    product: crate::messaging_artifact::NativeProduct,
 ) -> Result<crate::messaging_artifact::Status> {
     use crate::messaging_artifact::{Observation, Status};
     crate::policy_edit::with_install_policy(file, false, |text| {
         let policy = parse_policy(text, node)?;
-        Ok(match policy.messaging_install_observation.as_ref() {
-            Some(grant) => crate::messaging_artifact::observe(grant),
-            None => Status::new(Observation::NotEnrolled, None),
+        Ok(match native_grant(&policy, product) {
+            Some(grant) => crate::messaging_artifact::observe(product, grant),
+            None => Status::new(product, Observation::NotEnrolled, None),
         })
     })
 }
 
-pub(crate) struct MessagingReview {
+pub(crate) struct NativeReview {
     policy_revision: String,
     pub(crate) binding: crate::messaging_artifact::InstallBinding,
 }
 
-pub(crate) fn review_local_messaging_install(file: &Path, node: &str) -> Result<MessagingReview> {
+pub(crate) fn review_local_native_install(
+    file: &Path,
+    node: &str,
+    product: crate::messaging_artifact::NativeProduct,
+) -> Result<NativeReview> {
     use sha2::{Digest, Sha256};
     let retained = crate::policy_edit::RetainedPolicy::backup(file)?;
     let policy = parse_policy(&retained.text, node)?;
-    let grant = policy
-        .messaging_install_observation
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Messaging installation not enrolled"))?;
-    let binding = crate::messaging_artifact::review_install(grant)?;
+    let grant = native_grant(&policy, product)
+        .ok_or_else(|| anyhow::anyhow!("native installation not enrolled"))?;
+    let binding = crate::messaging_artifact::review_install(product, grant)?;
     retained.recheck()?;
-    Ok(MessagingReview {
+    Ok(NativeReview {
         policy_revision: format!("{:x}", Sha256::digest(retained.text.as_bytes())),
         binding,
     })
 }
 
-pub(crate) fn confirm_local_messaging_install(
+pub(crate) fn confirm_local_native_install(
     file: &Path,
     node: &str,
-    review: &MessagingReview,
+    product: crate::messaging_artifact::NativeProduct,
+    review: &NativeReview,
     active_owner: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
     let retained = crate::policy_edit::RetainedPolicy::for_operation(file, true)?;
     ensure!(
         format!("{:x}", Sha256::digest(retained.text.as_bytes())) == review.policy_revision,
-        "Messaging install policy changed since review"
+        "native install policy changed since review"
     );
     let policy = parse_policy(&retained.text, node)?;
-    let grant = policy
-        .messaging_install_observation
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Messaging installation not enrolled"))?;
-    crate::messaging_artifact::confirm_install(grant, &review.binding, || {
+    let grant = native_grant(&policy, product)
+        .ok_or_else(|| anyhow::anyhow!("native installation not enrolled"))?;
+    crate::messaging_artifact::confirm_install(product, grant, &review.binding, || {
         retained.recheck()?;
         active_owner()
     })

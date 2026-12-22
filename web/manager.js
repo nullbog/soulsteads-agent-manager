@@ -2449,12 +2449,14 @@
           softwareExternal("Official install guide", url + "#readme")));
       const records = machines.filter((m) => m.online).flatMap((m) =>
         m.resources.filter((r) => r.kind === entry.kind).map((r) => ({m, r})));
-      if (entry.kind === "acp" || entry.kind === "computer" ||
-          entry.kind === "chat-connector" || entry.prerelease) {
+      if (entry.kind === "acp" || entry.kind === "chat-connector" || entry.prerelease) {
         card.append(text("Release reference only. Follow the product guide to install or manage it."));
         list.append(card);
         continue;
       }
+      if (entry.kind === "computer") {
+        card.append(text("Native binary installation only. Follow the product guide to configure its private runtime."));
+      } else {
       card.append(el("h3", "Registered on selected machines"));
       if (!available.fleet || !machines.some((m) => m.online))
         card.append(text("No current host observations."));
@@ -2476,12 +2478,16 @@
             focusContent();
           }, "inspect"));
       }
-      if (entry.kind === "messaging") {
+      }
+      if (["messaging", "workboard", "router", "harness", "gateway", "forge", "computer"].includes(entry.kind)) {
+        const label = { messaging: "Messaging", workboard: "Workboard", router: "Model Router", harness: "Harness", gateway: "Gateway", forge: "Forge", computer: "Agent Computer" }[entry.kind];
         const target = host ? machines.find((m) => m.id === host) : null;
-        const status = text("Select an available local machine to inspect its owner's staged Messaging install.");
+        const status = text(`Select an available local machine to inspect its owner's staged ${label} install.`);
         status.setAttribute("aria-live", "polite");
         const controls = box("row");
-        const base = target ? `messaging-install/${encodeURIComponent(target.id)}` : "";
+        const base = !target ? "" : entry.kind === "messaging"
+          ? `messaging-install/${encodeURIComponent(target.id)}`
+          : `native-install/${encodeURIComponent(target.id)}/${entry.kind}`;
         const current = ownerSession => status.isConnected && session === ownerSession &&
           $("machine").value === target?.id;
         const failed = error => {
@@ -2491,7 +2497,7 @@
           }
           return false;
         };
-        async function preview(digest, ownerSession) {
+        async function preview(digest, version, ownerSession) {
           if (!current(ownerSession)) return;
           controls.replaceChildren();
           inspect.disabled = true;
@@ -2499,20 +2505,20 @@
           try {
             const result = await api(base + "/preview", {});
             if (!current(ownerSession)) return;
-            if (result.release !== "v0.7.0" || result.archive_sha256 !== digest ||
+            if (result.release !== version || result.archive_sha256 !== digest ||
                 !/^[0-9a-f-]{36}$/.test(result.ticket || "")) throw Error("invalid review");
-            status.textContent = `Install only Messaging v0.7.0 on ${machineLabel(target)} into the owner's enrolled unused directory. No service starts. Review expires in five minutes.`;
+            status.textContent = `Install only ${label} ${version} on ${machineLabel(target)} into the owner's enrolled unused directory. No service starts. Review expires in five minutes.`;
             status.append(" SHA-256: ", el("code", digest));
-            controls.append(btn("Confirm Messaging installation", async () => {
+            controls.append(btn(`Confirm ${label} installation`, async () => {
               if (!current(ownerSession)) return;
               controls.replaceChildren();
               inspect.disabled = true;
-              status.textContent = "Installing the reviewed Messaging binary…";
+              status.textContent = `Installing the reviewed ${label} binary…`;
               try {
                 const response = await api(base + "/confirm", { ticket: result.ticket, release: result.release });
                 if (!current(ownerSession)) return;
                 status.textContent = response.outcome === "installed"
-                  ? "Messaging binary and receipt verified. No user service was started. Check the installation receipt before continuing setup."
+                  ? `${label} binary and receipt verified. No user service was started. Check the installation receipt before continuing setup.`
                   : "Installation outcome unconfirmed. Check the local installation receipt before retrying.";
               } catch (error) {
                 if (!current(ownerSession) || failed(error)) return;
@@ -2542,7 +2548,7 @@
             if (current(ownerSession)) inspect.disabled = false;
           }
         }
-        const inspect = btn("Check local Messaging install", async () => {
+        const inspect = btn(`Check local ${label} install`, async () => {
           if (!target || target.transport !== "local" || target.vault_ssh || !target.online) return;
           const ownerSession = session;
           controls.replaceChildren();
@@ -2553,17 +2559,17 @@
             if (!current(ownerSession)) return;
             const descriptions = {
               not_enrolled: "No host-owner install observation grant. Ask the local owner to enroll a staged archive.",
-              unavailable: "The local Messaging installation status is unavailable.",
+              unavailable: `The local ${label} installation status is unavailable.`,
               archive_rejected: "The staged archive is missing, unsupported, or differs from the reviewed release.",
-              archive_verified: "Staged archive verified for v0.7.0. Installation still requires the local owner's explicit confirmation.",
+              archive_verified: `Staged archive verified for ${result.release}. Installation still requires the local owner's explicit confirmation.`,
               receipt_matches: "Installed binary matches its recorded receipt. Runtime and service health remain unverified.",
               existing_unverified: "A versioned destination exists but does not match a valid receipt. Review it locally before any install.",
             };
             status.textContent = descriptions[result.outcome] || descriptions.unavailable;
-            if (result.outcome === "archive_verified" && /^[a-f0-9]{64}$/.test(result.archive_sha256 || "")) {
+            if (result.outcome === "archive_verified" && /^[a-f0-9]{64}$/.test(result.archive_sha256 || "") && /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(result.release || "")) {
               status.append(" SHA-256: ", el("code", result.archive_sha256));
               if (result.install_granted)
-                controls.append(btn("Review Messaging installation", () => preview(result.archive_sha256, ownerSession), "inspect"));
+                controls.append(btn(`Review ${label} installation`, () => preview(result.archive_sha256, result.release, ownerSession), "inspect"));
               else status.append(" This host permits observation only.");
             }
           } catch (error) {
