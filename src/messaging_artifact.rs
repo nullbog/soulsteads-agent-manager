@@ -492,7 +492,7 @@ pub fn install(archive: &Path, root: &Path, confirm_release: &str) -> Result<Ins
 #[cfg(target_os = "linux")]
 mod local {
     use super::*;
-    use rustix::fs::{self as at, RenameFlags};
+    use rustix::fs::{self as at, AtFlags, Mode, OFlags, RenameFlags};
     use std::{
         fs::{self, File, Permissions},
         io::{self, Seek, SeekFrom, Write},
@@ -502,6 +502,122 @@ mod local {
 
     const RECEIPT: &str = "install-receipt.json";
     const MAX_BINARY: u64 = 256 * 1024 * 1024;
+
+    // Hold both the reviewed root and a private child descriptor. Never
+    // create or clean up files by resolving the configured root pathname.
+    struct Stage<'a> {
+        root: &'a File,
+        name: String,
+        file: File,
+        metadata: fs::Metadata,
+        binary: &'static str,
+        published: bool,
+    }
+
+    fn open_dir_at(root: &File, name: &str) -> Result<File> {
+        Ok(File::from(at::openat(
+            root,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    }
+
+    fn relative_dir_matches(root: &File, name: &str, expected: &fs::Metadata) -> Result<bool> {
+        let current = open_dir_at(root, name)?.metadata()?;
+        Ok(current.is_dir()
+            && current.dev() == expected.dev()
+            && current.ino() == expected.ino()
+            && current.uid() == expected.uid()
+            && current.mode() & 0o777 == 0o700)
+    }
+
+    impl<'a> Stage<'a> {
+        fn create(root: &'a File, binary: &'static str) -> Result<Self> {
+            let name = format!(".native-install-{}", uuid::Uuid::new_v4());
+            at::mkdirat(root, name.as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+            // If the newly created name cannot be safely opened or checked,
+            // leave it alone rather than removing an unverified directory.
+            let file = open_dir_at(root, &name)?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.uid() == crate::policy_edit::owner_uid()
+                    && metadata.mode() & 0o777 == 0o700,
+                "staging directory is not private (0700 required)"
+            );
+            ensure!(
+                relative_dir_matches(root, &name, &metadata)?,
+                "staging directory changed"
+            );
+            Ok(Self {
+                root,
+                name,
+                file,
+                metadata,
+                binary,
+                published: false,
+            })
+        }
+
+        fn create_new(&self, name: &str) -> Result<File> {
+            let file = File::from(at::openat(
+                &self.file,
+                name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            Ok(file)
+        }
+
+        fn verify(&self, root: &Path, parent: &fs::Metadata, name: &str) -> Result<()> {
+            ensure!(same_directory(root, parent)?, "install parent changed");
+            ensure!(
+                relative_dir_matches(self.root, name, &self.metadata)?,
+                "staging directory binding changed"
+            );
+            Ok(())
+        }
+    }
+
+    impl Drop for Stage<'_> {
+        fn drop(&mut self) {
+            if self.published
+                || !relative_dir_matches(self.root, &self.name, &self.metadata).unwrap_or(false)
+            {
+                return;
+            }
+            // Clean only the known private files through our retained
+            // descriptor while still bound. Never recursively remove a pathname.
+            for name in [self.binary, RECEIPT] {
+                let _ = at::unlinkat(&self.file, name, AtFlags::empty());
+            }
+            if relative_dir_matches(self.root, &self.name, &self.metadata).unwrap_or(false) {
+                let _ = at::unlinkat(self.root, self.name.as_str(), AtFlags::REMOVEDIR);
+            }
+        }
+    }
+
+    fn open_private_at(directory: &File, name: &str, mode: u32, uid: u32) -> Result<File> {
+        let file = File::from(at::openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.uid() == uid && meta.mode() & 0o777 == mode && meta.nlink() == 1,
+            "not a private installation file"
+        );
+        Ok(file)
+    }
+
+    fn same_file(one: &File, other: &File) -> Result<bool> {
+        let a = one.metadata()?;
+        let b = other.metadata()?;
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
 
     fn open_root(product: NativeProduct, root: &Path) -> Result<(File, fs::Metadata)> {
         ensure!(
@@ -523,8 +639,8 @@ mod local {
             "use an owned private install parent (0700)"
         );
         ensure!(same_directory(root, &parent)?, "install parent changed");
-        match fs::symlink_metadata(root.join(product.directory())) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        match at::statat(&root_file, product.directory(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => {}
             _ => anyhow::bail!("destination exists or cannot be inspected"),
         }
         Ok((root_file, parent))
@@ -587,19 +703,9 @@ mod local {
             ),
             "reviewed root or archive differs"
         );
-        let stage = tempfile::Builder::new()
-            .prefix(".native-install-")
-            .tempdir_in(root)?;
-        ensure!(
-            same_directory(root, &parent)?,
-            "install parent changed; no installation published"
-        );
-        let mut binary = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(stage.path().join(product.binary()))?;
+        let stage = Stage::create(&root_file, product.binary())?;
+        stage.verify(root, &parent, &stage.name)?;
+        let mut binary = stage.create_new(product.binary())?;
         extract_member(&data, release.member, &mut binary)?;
         commit(root, &root_file, &parent, stage, binary, release, recheck)
     }
@@ -656,25 +762,28 @@ mod local {
     }
 
     fn receipt_matches(installed: &Path, release: Release) -> Result<bool> {
-        crate::owner::private_root(installed)?;
-        let open = |name: &str, mode: u32| -> Result<File> {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(installed.join(name))?;
-            let meta = file.metadata()?;
-            ensure!(
-                meta.is_file()
-                    && meta.uid() == crate::policy_edit::owner_uid()
-                    && meta.mode() & 0o777 == mode
-                    && meta.nlink() == 1,
-                "not a private installation file"
-            );
-            Ok(file)
-        };
-        let receipt = open(RECEIPT, 0o600)?;
+        let root = installed.parent().context("missing install parent")?;
+        crate::owner::private_root(root)?;
+        let root_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)?;
+        let parent = root_file.metadata()?;
+        ensure!(
+            parent.uid() == crate::policy_edit::owner_uid() && same_directory(root, &parent)?,
+            "install parent changed"
+        );
+        let name = release.product.directory();
+        ensure!(installed == root.join(name), "wrong installation directory");
+        let directory = open_dir_at(&root_file, name)?;
+        let metadata = directory.metadata()?;
+        ensure!(
+            metadata.uid() == parent.uid() && relative_dir_matches(&root_file, name, &metadata)?,
+            "not a private installation directory"
+        );
+        let receipt = open_private_at(&directory, RECEIPT, 0o600, parent.uid())?;
         ensure!(receipt.metadata()?.len() <= 4096, "receipt too large");
-        let stored: StoredReceipt = serde_json::from_reader(receipt.take(4097))?;
+        let stored: StoredReceipt = serde_json::from_reader((&receipt).take(4097))?;
         ensure!(
             stored.release == release.product.version()
                 && stored.archive_sha256 == release.sha256
@@ -685,8 +794,23 @@ mod local {
                 && !stored.service_started,
             "wrong installation receipt"
         );
-        let mut binary = open(release.product.binary(), 0o700)?;
-        Ok(binary_digest(&mut binary)? == (stored.binary_sha256, stored.binary_bytes))
+        let mut binary =
+            open_private_at(&directory, release.product.binary(), 0o700, parent.uid())?;
+        let matches = binary_digest(&mut binary)? == (stored.binary_sha256, stored.binary_bytes);
+        ensure!(
+            same_directory(root, &parent)?
+                && relative_dir_matches(&root_file, name, &metadata)?
+                && same_file(
+                    &receipt,
+                    &open_private_at(&directory, RECEIPT, 0o600, parent.uid())?
+                )?
+                && same_file(
+                    &binary,
+                    &open_private_at(&directory, release.product.binary(), 0o700, parent.uid())?
+                )?,
+            "installation directory or files changed during observation"
+        );
+        Ok(matches)
     }
 
     fn check_glibc(product: NativeProduct) -> Result<()> {
@@ -717,6 +841,7 @@ mod local {
             && current.dev() == previous.dev()
             && current.ino() == previous.ino()
             && current.uid() == previous.uid()
+            && current.mode() == previous.mode()
             && current.mode() & 0o077 == 0)
     }
 
@@ -777,13 +902,13 @@ mod local {
         root: &Path,
         root_file: &File,
         parent: &fs::Metadata,
-        stage: tempfile::TempDir,
+        mut stage: Stage<'_>,
         mut binary: File,
         release: Release,
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<InstallReceipt> {
         let product = release.product;
-        fs::set_permissions(stage.path(), Permissions::from_mode(0o700))?;
+        stage.verify(root, parent, &stage.name)?;
         let (binary_sha256, binary_bytes) = binary_digest(&mut binary)?;
         binary.set_permissions(Permissions::from_mode(0o700))?;
         binary.sync_all()?;
@@ -798,80 +923,79 @@ mod local {
             runtime_checked: false,
             service_started: false,
         };
-        let mut report = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(stage.path().join(RECEIPT))?;
+        let mut report = stage.create_new(RECEIPT)?;
         let mut receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
         receipt_bytes.push(b'\n');
         report.write_all(&receipt_bytes)?;
         report.sync_all()?;
-        File::open(stage.path())?.sync_all()?;
-        ensure!(
-            same_directory(root, parent)?,
-            "install parent changed; no installation published"
-        );
-        let stage_name = stage
-            .path()
-            .file_name()
-            .context("missing staging directory name")?;
-        // Publish binary and receipt together. Never replace an existing
-        // destination, even if it appeared after inspection.
+        stage.file.sync_all()?;
+        // Recheck owner policy and then the exact directory and file bindings
+        // immediately before the descriptor-relative no-replace publication.
         recheck()?;
+        stage.verify(root, parent, &stage.name)?;
+        ensure!(
+            same_file(
+                &binary,
+                &open_private_at(&stage.file, product.binary(), 0o700, parent.uid())?,
+            )? && same_file(
+                &report,
+                &open_private_at(&stage.file, RECEIPT, 0o600, parent.uid())?,
+            )?,
+            "staged installation files changed"
+        );
+        stage.verify(root, parent, &stage.name)?;
         at::renameat_with(
             root_file,
-            stage_name,
+            stage.name.as_str(),
             root_file,
             product.directory(),
             RenameFlags::NOREPLACE,
         )
         .context("install not published; destination may already exist")?;
-        // From this point onward, an error must be treated as an uncertain
-        // receipt; do not retry into that directory or remove it automatically.
+        // From this point onward, an error is an uncertain receipt. Never
+        // remove or retry the published directory automatically.
+        stage.published = true;
         root_file
             .sync_all()
             .context("installation published; inspect receipt before retrying")?;
-        ensure!(
-            same_directory(root, parent)?,
-            "installation published; install parent changed, inspect receipt"
-        );
-        let mut readback = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(receipt.install_directory.join(product.binary()))
+        stage
+            .verify(root, parent, product.directory())
+            .context("installation published; directory binding changed")?;
+        let mut readback = open_private_at(&stage.file, product.binary(), 0o700, parent.uid())
             .context("installation published; inspect receipt before retrying")?;
-        let metadata = readback.metadata()?;
         ensure!(
-            metadata.is_file()
-                && metadata.uid() == parent.uid()
-                && metadata.mode() & 0o777 == 0o700,
-            "installation published; binary ownership or permissions changed"
+            same_file(&binary, &readback)?
+                && binary_digest(&mut readback)?
+                    == (receipt.binary_sha256.clone(), receipt.binary_bytes),
+            "installation published; binary readback differs"
         );
-        ensure!(
-            binary_digest(&mut readback)? == (receipt.binary_sha256.clone(), receipt.binary_bytes),
-            "installation published; readback differs from receipt"
-        );
-        let report = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(receipt.install_directory.join(RECEIPT))
+        let report_readback = open_private_at(&stage.file, RECEIPT, 0o600, parent.uid())
             .context("installation published; inspect receipt before retrying")?;
-        let metadata = report.metadata()?;
         ensure!(
-            metadata.is_file()
-                && metadata.uid() == parent.uid()
-                && metadata.mode() & 0o777 == 0o600,
-            "installation published; receipt ownership or permissions changed"
+            same_file(&report, &report_readback)?,
+            "installation published; receipt file binding changed"
         );
         let mut actual = Vec::new();
-        report
+        report_readback
             .take(receipt_bytes.len() as u64 + 1)
             .read_to_end(&mut actual)?;
         ensure!(
             actual == receipt_bytes,
             "installation published; receipt readback differs"
         );
+        ensure!(
+            same_file(
+                &binary,
+                &open_private_at(&stage.file, product.binary(), 0o700, parent.uid())?
+            )? && same_file(
+                &report,
+                &open_private_at(&stage.file, RECEIPT, 0o600, parent.uid())?
+            )?,
+            "installation published; file bindings changed during readback"
+        );
+        stage
+            .verify(root, parent, product.directory())
+            .context("installation published; directory binding changed")?;
         Ok(receipt)
     }
 
@@ -910,6 +1034,89 @@ mod local {
         }
 
         #[test]
+        fn directory_rebind_leaves_replacement_tree_untouched() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().join("root");
+            let moved = fixture.path().join("retained");
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, Permissions::from_mode(0o700))?;
+            let root_file = File::open(&root)?;
+            let parent = root_file.metadata()?;
+            let product = NativeProduct::Messaging;
+            let stage = Stage::create(&root_file, product.binary())?;
+            let mut binary = stage.create_new(product.binary())?;
+            binary.write_all(b"fixture")?;
+            assert!(
+                commit(&root, &root_file, &parent, stage, binary, X86_64, || {
+                    fs::rename(&root, &moved)?;
+                    fs::create_dir(&root)?;
+                    fs::set_permissions(&root, Permissions::from_mode(0o700))?;
+                    Ok(())
+                },)
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(&root)?.count(), 0);
+            assert!(!moved.join(product.directory()).exists());
+            assert_eq!(fs::read_dir(&moved)?.count(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn stage_creation_remains_bound_to_retained_root() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().join("root");
+            let moved = fixture.path().join("retained");
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, Permissions::from_mode(0o700))?;
+            let root_file = File::open(&root)?;
+            let parent = root_file.metadata()?;
+            fs::rename(&root, &moved)?;
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, Permissions::from_mode(0o700))?;
+            let stage = Stage::create(&root_file, NativeProduct::Messaging.binary())?;
+            assert!(stage.verify(&root, &parent, &stage.name).is_err());
+            assert_eq!(fs::read_dir(&root)?.count(), 0);
+            assert_eq!(fs::read_dir(&moved)?.count(), 1);
+            drop(stage);
+            assert_eq!(fs::read_dir(&moved)?.count(), 0);
+            assert_eq!(fs::read_dir(&root)?.count(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn stage_rebind_does_not_write_or_remove_replacement() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            fs::set_permissions(root.path(), Permissions::from_mode(0o700))?;
+            let root_file = File::open(root.path())?;
+            let parent = root_file.metadata()?;
+            let product = NativeProduct::Messaging;
+            let stage = Stage::create(&root_file, product.binary())?;
+            let mut binary = stage.create_new(product.binary())?;
+            binary.write_all(b"fixture")?;
+            let replacement = root.path().join(&stage.name);
+            let retained = root.path().join("retained-stage");
+            fs::rename(&replacement, &retained)?;
+            fs::create_dir(&replacement)?;
+            fs::set_permissions(&replacement, Permissions::from_mode(0o700))?;
+            assert!(
+                commit(
+                    root.path(),
+                    &root_file,
+                    &parent,
+                    stage,
+                    binary,
+                    X86_64,
+                    || Ok(()),
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(&replacement)?.count(), 0);
+            assert!(!root.path().join(product.directory()).exists());
+            assert!(!retained.join(RECEIPT).exists());
+            Ok(())
+        }
+
+        #[test]
         fn commits_binary_and_receipt_without_replacement() -> Result<()> {
             let root = tempfile::tempdir()?;
             fs::set_permissions(root.path(), Permissions::from_mode(0o700))?;
@@ -917,13 +1124,8 @@ mod local {
             let parent = root_file.metadata()?;
             let commit_fixture = |release: Release, bytes: &[u8]| -> Result<InstallReceipt> {
                 let product = release.product;
-                let stage = tempfile::tempdir_in(root.path())?;
-                let mut binary = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(stage.path().join(product.binary()))?;
+                let stage = Stage::create(&root_file, product.binary())?;
+                let mut binary = stage.create_new(product.binary())?;
                 binary.write_all(bytes)?;
                 commit(
                     root.path(),

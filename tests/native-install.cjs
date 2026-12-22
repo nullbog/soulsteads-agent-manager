@@ -91,8 +91,11 @@ async function main() {
         await page.goto(url + "/?view=software");
         await page.getByLabel("Access key").fill(key);
         await page.getByRole("button", { name: "Sign in", exact: true }).click();
-        if (await page.getByRole("button", { name: "Filters", exact: true }).isVisible())
-          await page.getByRole("button", { name: "Filters", exact: true }).click();
+        const filters = page.getByRole("button", { name: /^Filters(?: \(\d+\))?$/ });
+        await filters.waitFor({ state: "visible" });
+        if (await filters.getAttribute("aria-expanded") === "false") await filters.click();
+        assert.equal(await filters.getAttribute("aria-expanded"), "true");
+        await page.locator('#machine option[value="local"]').waitFor({ state: "attached" });
         await page.getByLabel("Machine", { exact: true }).selectOption("local");
         await page.getByRole("button", { name: `Check local ${label} install` }).click();
         await page.getByRole("button", { name: `Review ${label} installation` }).click();
