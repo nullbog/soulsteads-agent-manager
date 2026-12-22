@@ -118,6 +118,7 @@ as an official redistribution bundle.
 | Gateway | [v0.2.0](https://github.com/soulsteads/soulsteads-agent-gateway/releases/tag/v0.2.0) | 2.38 | `soulsteads-agent-gateway` |
 | Forge | [v0.4.0](https://github.com/soulsteads/soulsteads-agent-forge/releases/tag/v0.4.0) | 2.39 | `soulsteads-forge` |
 | Agent Computer | [v0.2.0](https://github.com/soulsteads/soulsteads-agent-computer/releases/tag/v0.2.0) | 2.39 | `agent-computer` |
+| ACP | [v0.2.0](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0) | 2.39 | `soulsteads-acp` |
 
 On the selected local machine, download each correct official archive into a
 separate staging directory. Review the release, then enroll the exact paths
@@ -131,7 +132,7 @@ archive = "/home/owner/downloads/soulsteads-agent-workboard-linux-x86_64.tar.gz"
 root = "/home/owner/native-installs"
 ```
 
-Use `router`, `harness`, `gateway`, `forge` or `computer` for the other
+Use `router`, `harness`, `gateway`, `forge`, `computer` or `acp` for the other
 product keys and their own official archives. The parent directory can be
 shared; each product installs into a distinct fixed versioned child directory
 and has its own receipt. Messaging retains its existing
@@ -139,13 +140,15 @@ and has its own receipt. Messaging retains its existing
 A review ticket is bound to its specific product as well as the owner and
 machine; it cannot confirm another product. From the selected machine's
 Software card, check, review and explicitly confirm each installation.
-No product is configured or started by this operation.
+No product is configured or started by this operation. ACP installs its
+network-enabled CLI only; Manager does not start a listener, spawn agents,
+or configure network credentials.
 
 The optional actual-release fixture exercises the typed Manager endpoints and
 independent CLI version checks on a disposable Linux owner installation:
 set `WORKBOARD_ARCHIVE`, `ROUTER_ARCHIVE`, `HARNESS_ARCHIVE` and `MANAGER_BIN`,
 then `node tests/native-install.cjs`. Optionally supply `GATEWAY_ARCHIVE`,
-`FORGE_ARCHIVE` and `COMPUTER_ARCHIVE`. Add `NATIVE_BROWSER=1` to test Workboard
+`FORGE_ARCHIVE`, `COMPUTER_ARCHIVE` and `ACP_ARCHIVE`. Add `NATIVE_BROWSER=1` to test Workboard
 confirmation through actual Chromium with Playwright.
 
 Stable Python products (Home and Skillstore) need a separate reviewed offline

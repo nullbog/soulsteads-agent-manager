@@ -1,6 +1,6 @@
 // Optional actual-release native adapter QA. Ordinary Linux user only.
 // Supply WORKBOARD_ARCHIVE, ROUTER_ARCHIVE, HARNESS_ARCHIVE (and optionally
-// GATEWAY_ARCHIVE, FORGE_ARCHIVE, COMPUTER_ARCHIVE), plus MANAGER_BIN.
+// GATEWAY_ARCHIVE, FORGE_ARCHIVE, COMPUTER_ARCHIVE, ACP_ARCHIVE), plus MANAGER_BIN.
 // No credentials, services or runtime configuration are provisioned.
 const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
@@ -18,6 +18,7 @@ const candidates = [
   ["gateway", "Gateway", "v0.2.0", "soulsteads-agent-gateway-v0.2.0", "soulsteads-agent-gateway"],
   ["forge", "Forge", "v0.4.0", "soulsteads-agent-forge-v0.4.0", "soulsteads-forge"],
   ["computer", "Agent Computer", "v0.2.0", "soulsteads-agent-computer-v0.2.0", "agent-computer"],
+  ["acp", "ACP", "v0.2.0", "soulsteads-acp-v0.2.0", "soulsteads-acp"],
 ];
 
 async function main() {

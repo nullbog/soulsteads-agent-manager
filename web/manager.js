@@ -2449,13 +2449,15 @@
           softwareExternal("Official install guide", url + "#readme")));
       const records = machines.filter((m) => m.online).flatMap((m) =>
         m.resources.filter((r) => r.kind === entry.kind).map((r) => ({m, r})));
-      if (entry.kind === "acp" || entry.kind === "chat-connector" || entry.prerelease) {
+      if (entry.kind === "chat-connector" || entry.prerelease) {
         card.append(text("Release reference only. Follow the product guide to install or manage it."));
         list.append(card);
         continue;
       }
       if (entry.kind === "computer") {
         card.append(text("Native binary installation only. Follow the product guide to configure its private runtime."));
+      } else if (entry.kind === "acp") {
+        card.append(text("Native CLI installation only. No listener, agent process or network configuration is started."));
       } else {
       card.append(el("h3", "Registered on selected machines"));
       if (!available.fleet || !machines.some((m) => m.online))
@@ -2479,8 +2481,8 @@
           }, "inspect"));
       }
       }
-      if (["messaging", "workboard", "router", "harness", "gateway", "forge", "computer"].includes(entry.kind)) {
-        const label = { messaging: "Messaging", workboard: "Workboard", router: "Model Router", harness: "Harness", gateway: "Gateway", forge: "Forge", computer: "Agent Computer" }[entry.kind];
+      if (["messaging", "workboard", "router", "harness", "gateway", "forge", "computer", "acp"].includes(entry.kind)) {
+        const label = { messaging: "Messaging", workboard: "Workboard", router: "Model Router", harness: "Harness", gateway: "Gateway", forge: "Forge", computer: "Agent Computer", acp: "ACP" }[entry.kind];
         const target = host ? machines.find((m) => m.id === host) : null;
         const status = text(`Select an available local machine to inspect its owner's staged ${label} install.`);
         status.setAttribute("aria-live", "polite");
