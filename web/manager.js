@@ -2480,14 +2480,77 @@
         const target = host ? machines.find((m) => m.id === host) : null;
         const status = text("Select an available local machine to inspect its owner's staged Messaging install.");
         status.setAttribute("aria-live", "polite");
+        const controls = box("row");
+        const base = target ? `messaging-install/${encodeURIComponent(target.id)}` : "";
+        const current = ownerSession => status.isConnected && session === ownerSession &&
+          $("machine").value === target?.id;
+        const failed = error => {
+          if (error.message === "401") {
+            logout(authMode === "account" ? "Your session ended. Sign in again." : "Access key not accepted.");
+            return true;
+          }
+          return false;
+        };
+        async function preview(digest, ownerSession) {
+          if (!current(ownerSession)) return;
+          controls.replaceChildren();
+          inspect.disabled = true;
+          status.textContent = "Preparing a one-use installation review…";
+          try {
+            const result = await api(base + "/preview", {});
+            if (!current(ownerSession)) return;
+            if (result.release !== "v0.7.0" || result.archive_sha256 !== digest ||
+                !/^[0-9a-f-]{36}$/.test(result.ticket || "")) throw Error("invalid review");
+            status.textContent = `Install only Messaging v0.7.0 on ${machineLabel(target)} into the owner's enrolled unused directory. No service starts. Review expires in five minutes.`;
+            status.append(" SHA-256: ", el("code", digest));
+            controls.append(btn("Confirm Messaging installation", async () => {
+              if (!current(ownerSession)) return;
+              controls.replaceChildren();
+              inspect.disabled = true;
+              status.textContent = "Installing the reviewed Messaging binary…";
+              try {
+                const response = await api(base + "/confirm", { ticket: result.ticket, release: result.release });
+                if (!current(ownerSession)) return;
+                status.textContent = response.outcome === "installed"
+                  ? "Messaging binary and receipt verified. No user service was started. Check the installation receipt before continuing setup."
+                  : "Installation outcome unconfirmed. Check the local installation receipt before retrying.";
+              } catch (error) {
+                if (!current(ownerSession) || failed(error)) return;
+                status.textContent = "Installation outcome unconfirmed. Check the local installation receipt before retrying.";
+              } finally {
+                if (current(ownerSession)) inspect.disabled = false;
+              }
+            }, "primary"));
+            controls.append(btn("Cancel review", async () => {
+              if (!current(ownerSession)) return;
+              controls.replaceChildren();
+              inspect.disabled = true;
+              try {
+                await api(base + "/cancel", { ticket: result.ticket });
+                if (current(ownerSession)) status.textContent = "Review canceled. No install request was submitted.";
+              } catch (error) {
+                if (!current(ownerSession) || failed(error)) return;
+                status.textContent = "Review cancellation unconfirmed. Check the local installation status.";
+              } finally {
+                if (current(ownerSession)) inspect.disabled = false;
+              }
+            }));
+          } catch (error) {
+            if (!current(ownerSession) || failed(error)) return;
+            status.textContent = "Review declined. Check the current host grant, archive, prerequisites and destination.";
+          } finally {
+            if (current(ownerSession)) inspect.disabled = false;
+          }
+        }
         const inspect = btn("Check local Messaging install", async () => {
           if (!target || target.transport !== "local" || target.vault_ssh || !target.online) return;
           const ownerSession = session;
+          controls.replaceChildren();
           inspect.disabled = true;
           status.textContent = "Checking the selected machine…";
           try {
-            const result = await api(`messaging-install/${encodeURIComponent(target.id)}`);
-            if (!status.isConnected || session !== ownerSession || $("machine").value !== target.id) return;
+            const result = await api(base);
+            if (!current(ownerSession)) return;
             const descriptions = {
               not_enrolled: "No host-owner install observation grant. Ask the local owner to enroll a staged archive.",
               unavailable: "The local Messaging installation status is unavailable.",
@@ -2497,22 +2560,21 @@
               existing_unverified: "A versioned destination exists but does not match a valid receipt. Review it locally before any install.",
             };
             status.textContent = descriptions[result.outcome] || descriptions.unavailable;
-            if (result.outcome === "archive_verified" && /^[a-f0-9]{64}$/.test(result.archive_sha256 || ""))
+            if (result.outcome === "archive_verified" && /^[a-f0-9]{64}$/.test(result.archive_sha256 || "")) {
               status.append(" SHA-256: ", el("code", result.archive_sha256));
-          } catch (error) {
-            if (!status.isConnected || session !== ownerSession || $("machine").value !== target.id) return;
-            if (error.message === "401") {
-              logout(authMode === "account" ? "Your session ended. Sign in again." : "Access key not accepted.");
-              return;
+              if (result.install_granted)
+                controls.append(btn("Review Messaging installation", () => preview(result.archive_sha256, ownerSession), "inspect"));
+              else status.append(" This host permits observation only.");
             }
+          } catch (error) {
+            if (!current(ownerSession) || failed(error)) return;
             status.textContent = "The selected machine did not return an install observation.";
           } finally {
-            if (status.isConnected && session === ownerSession && $("machine").value === target.id)
-              inspect.disabled = false;
+            if (current(ownerSession)) inspect.disabled = false;
           }
         }, "inspect");
         inspect.disabled = !target?.online || target.transport !== "local" || Boolean(target.vault_ssh);
-        card.append(inspect, status);
+        card.append(inspect, status, controls);
       }
       if (entry.kind === "skillstore") {
         const target = host ? machines.find((m) => m.id === host) : null;

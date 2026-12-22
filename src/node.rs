@@ -740,6 +740,50 @@ pub(crate) fn messaging_install_status(
     })
 }
 
+pub(crate) struct MessagingReview {
+    policy_revision: String,
+    pub(crate) binding: crate::messaging_artifact::InstallBinding,
+}
+
+pub(crate) fn review_local_messaging_install(file: &Path, node: &str) -> Result<MessagingReview> {
+    use sha2::{Digest, Sha256};
+    let retained = crate::policy_edit::RetainedPolicy::backup(file)?;
+    let policy = parse_policy(&retained.text, node)?;
+    let grant = policy
+        .messaging_install_observation
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Messaging installation not enrolled"))?;
+    let binding = crate::messaging_artifact::review_install(grant)?;
+    retained.recheck()?;
+    Ok(MessagingReview {
+        policy_revision: format!("{:x}", Sha256::digest(retained.text.as_bytes())),
+        binding,
+    })
+}
+
+pub(crate) fn confirm_local_messaging_install(
+    file: &Path,
+    node: &str,
+    review: &MessagingReview,
+    active_owner: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let retained = crate::policy_edit::RetainedPolicy::for_operation(file, true)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(retained.text.as_bytes())) == review.policy_revision,
+        "Messaging install policy changed since review"
+    );
+    let policy = parse_policy(&retained.text, node)?;
+    let grant = policy
+        .messaging_install_observation
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Messaging installation not enrolled"))?;
+    crate::messaging_artifact::confirm_install(grant, &review.binding, || {
+        retained.recheck()?;
+        active_owner()
+    })
+}
+
 pub(crate) fn skillstore_install(
     file: &Path,
     node: &str,

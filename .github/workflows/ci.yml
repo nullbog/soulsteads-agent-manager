@@ -42,6 +42,16 @@ jobs:
       - run: python3 tests/fleet.py
       - run: python3 tests/owner_cli.py
       - run: python3 tests/install.py
+      - name: Verify owner-confirmed Messaging installation through the real API
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 180 \
+            https://github.com/soulsteads/soulsteads-agent-messaging/releases/download/v0.7.0/soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz -o "$archive"
+          printf '%s  %s\n' 700fc449de731091f72675c21985e68a0847ce11c74e040301b8b49a72d42275 "$archive" | sha256sum -c -
+          MESSAGING_API_ONLY=1 MESSAGING_ARCHIVE="$archive" MANAGER_BIN=target/debug/soulsteads-agent-manager node tests/messaging-install.cjs
       - run: target/debug/soulsteads-agent-manager --version
 
   install-entry-points:

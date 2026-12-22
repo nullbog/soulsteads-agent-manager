@@ -61,7 +61,7 @@ local='${join(root, "offline.toml")}'
     const endpoint = url + "/api/messaging-install/west";
     assert.equal((await fetch(endpoint)).status, 401);
     assert.equal((await fetch(endpoint, { headers: { Authorization: "Bearer " + key },
-      method: "POST", body: "{}" })).status, 405);
+      method: "POST", body: "{}", })).status, 403);
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || undefined });
     for (const width of [1280, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 850 } });

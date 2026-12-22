@@ -43,6 +43,8 @@ struct Manager {
     container_readers: Semaphore,
     discovery_readers: Semaphore,
     install_readers: Arc<Semaphore>,
+    messaging_reviews:
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, PendingMessagingReview>>,
     backup: skillstore_backup::BackupState,
     plugin_reviews: hermes_skillstore_plugin::Reviews,
     journal: std::sync::Mutex<crate::journal::Journal>,
@@ -68,6 +70,170 @@ impl Manager {
 struct InstallConfirmation {
     revision: String,
     ticket: uuid::Uuid,
+}
+
+struct PendingMessagingReview {
+    owner_hash: String,
+    node: String,
+    expires: std::time::Instant,
+    review: crate::node::MessagingReview,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessagingPreview {}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessagingConfirmation {
+    ticket: uuid::Uuid,
+    release: String,
+}
+
+fn messaging_owner(app: &App, headers: &axum::http::HeaderMap) -> Result<String, Code> {
+    let token = owner_token(headers).ok_or(Code::UNAUTHORIZED)?;
+    let setup = owner::setup(&app.root).map_err(storage_error)?;
+    if !session_active(app, token, setup) {
+        return Err(Code::UNAUTHORIZED);
+    }
+    Ok(token.to_owned())
+}
+
+fn messaging_owner_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn messaging_local_policy(app: &App, node: &str) -> Result<PathBuf, Code> {
+    let machine = app
+        .fleet
+        .machine
+        .iter()
+        .find(|m| m.id == node)
+        .ok_or(Code::NOT_FOUND)?;
+    if machine.ssh.is_some() || machine.vault_ssh.is_some() {
+        return Err(Code::FORBIDDEN);
+    }
+    machine.local.clone().ok_or(Code::FORBIDDEN)
+}
+
+async fn messaging_install_preview(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(node): axum::extract::Path<String>,
+    Json(_): Json<MessagingPreview>,
+) -> Result<Json<Value>, Code> {
+    let owner = messaging_owner(&app, &headers)?;
+    let owner_hash = messaging_owner_hash(&owner);
+    let policy = messaging_local_policy(&app, &node)?;
+    let permit = app
+        .install_readers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let target = node.clone();
+    let review = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::node::review_local_messaging_install(&policy, &target)
+    })
+    .await
+    .map_err(storage_error)?
+    .map_err(|_| Code::CONFLICT)?;
+    messaging_owner(&app, &headers)?;
+    let mut reviews = app.messaging_reviews.lock().map_err(storage_error)?;
+    let now = std::time::Instant::now();
+    reviews.retain(|_, pending| {
+        pending.expires > now && (pending.owner_hash != owner_hash || pending.node != node)
+    });
+    if reviews.len() >= 32 {
+        return Err(Code::TOO_MANY_REQUESTS);
+    }
+    let ticket = uuid::Uuid::new_v4();
+    let sha = review.binding.archive_sha256.clone();
+    reviews.insert(
+        ticket,
+        PendingMessagingReview {
+            owner_hash,
+            node,
+            expires: now + std::time::Duration::from_secs(300),
+            review,
+        },
+    );
+    Ok(Json(
+        json!({"ticket": ticket, "release":"v0.7.0", "archive_sha256": sha}),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessagingCancel {
+    ticket: uuid::Uuid,
+}
+
+async fn messaging_install_cancel(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(node): axum::extract::Path<String>,
+    Json(cancel): Json<MessagingCancel>,
+) -> Result<Json<Value>, Code> {
+    let token = messaging_owner(&app, &headers)?;
+    messaging_local_policy(&app, &node)?;
+    let mut reviews = app.messaging_reviews.lock().map_err(storage_error)?;
+    let expected = reviews.get(&cancel.ticket).ok_or(Code::CONFLICT)?;
+    if expected.node != node || expected.owner_hash != messaging_owner_hash(&token) {
+        return Err(Code::CONFLICT);
+    }
+    reviews.remove(&cancel.ticket);
+    Ok(Json(json!({"outcome":"canceled"})))
+}
+
+async fn messaging_install_confirm(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(node): axum::extract::Path<String>,
+    Json(confirm): Json<MessagingConfirmation>,
+) -> Result<Json<Value>, Code> {
+    let token = messaging_owner(&app, &headers)?;
+    if confirm.release != "v0.7.0" || confirm.ticket.is_nil() {
+        return Err(Code::BAD_REQUEST);
+    }
+    let policy = messaging_local_policy(&app, &node)?;
+    let permit = app
+        .install_readers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let pending = {
+        let mut reviews = app.messaging_reviews.lock().map_err(storage_error)?;
+        let now = std::time::Instant::now();
+        reviews.retain(|_, pending| pending.expires > now);
+        let expected = reviews.get(&confirm.ticket).ok_or(Code::CONFLICT)?;
+        if expected.node != node || expected.owner_hash != messaging_owner_hash(&token) {
+            return Err(Code::CONFLICT);
+        }
+        // Consume exactly once before dispatch. A lost response never reuses it.
+        reviews.remove(&confirm.ticket).ok_or(Code::CONFLICT)?
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::node::confirm_local_messaging_install(&policy, &node, &pending.review, || {
+            ensure!(
+                owner::setup(&app.root).is_ok_and(|mode| session_active(&app, &token, mode)),
+                "owner session ended before publication"
+            );
+            ensure!(
+                std::time::Instant::now() < pending.expires,
+                "Messaging install review expired"
+            );
+            Ok(())
+        })
+    })
+    .await
+    .map_err(storage_error)?;
+    // A failure may occur after publication. Readback, never an automatic retry.
+    Ok(Json(
+        json!({"outcome": if result.is_ok() {"installed"} else {"unconfirmed"}}),
+    ))
 }
 
 async fn messaging_install_status(
@@ -408,6 +574,7 @@ async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response 
             || path.starts_with("/api/owner/")
             || path == "/api/vault"
             || path.starts_with("/api/skillstore-backup/")
+            || path.starts_with("/api/messaging-install/")
             || path.starts_with("/api/containers/")
             || path.starts_with("/api/app-login/")
             || path == "/api/machine-enrollments");
@@ -814,6 +981,7 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         container_readers: Semaphore::new(2),
         discovery_readers: Semaphore::new(2),
         install_readers: Arc::new(Semaphore::new(2)),
+        messaging_reviews: std::sync::Mutex::new(std::collections::HashMap::new()),
         backup: skillstore_backup::BackupState::new(),
         plugin_reviews: hermes_skillstore_plugin::Reviews::default(),
     });
@@ -996,6 +1164,18 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         .route(
             "/api/messaging-install/{node}",
             get(messaging_install_status),
+        )
+        .route(
+            "/api/messaging-install/{node}/preview",
+            post(messaging_install_preview),
+        )
+        .route(
+            "/api/messaging-install/{node}/confirm",
+            post(messaging_install_confirm),
+        )
+        .route(
+            "/api/messaging-install/{node}/cancel",
+            post(messaging_install_cancel),
         )
         .route("/api/act", axum::routing::post(act))
         .route("/api/history", get(history))

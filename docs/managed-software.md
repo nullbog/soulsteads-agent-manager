@@ -68,6 +68,8 @@ directories:
 ```toml
 [messaging_install_observation]
 inspect = true
+# Optional: separately permit an owner-confirmed local native install.
+install = true
 archive = "/home/owner/downloads/soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz"
 root = "/home/owner/messaging-install"
 ```
@@ -76,15 +78,28 @@ From **Software**, select that local machine and click **Check local Messaging
 install**. Manager shows whether the pinned archive verifies or the installed
 binary matches its recorded receipt. A matching receipt is not independent
 runtime or provenance verification. Existing installations without a matching
-receipt remain unverified. The UI cannot supply or change the paths, initiate
-an installation, or forward this observation over SSH. The local owner can
-perform the reviewed CLI installation above, then check the result again.
+receipt remain unverified. The UI cannot supply or change the paths, or forward this operation over SSH.
+With the optional `install = true` grant, choose **Review Messaging installation**,
+review the pinned version and digest, then **Confirm Messaging installation**.
+The owner session and exact machine policy, archive digest and private root identity
+are bound to a one-use review expiring in five minutes. A new review replaces
+the prior review for that owner and machine. Cancellation revokes its ticket.
+Manager checks the grant and owner session again before publication; it rejects
+stale reviews, expired tickets and existing destinations. It never starts
+Messaging or creates a user service. If confirmation returns an uncertain
+outcome, check the installation receipt before requesting another review.
+
+Run the optional real-release fixture on qualified Linux using an ordinary
+owner, the previously downloaded pinned Messaging archive, and Manager's
+built executable. Set `MESSAGING_ARCHIVE` and `MANAGER_BIN`, then run
+`node tests/messaging-install.cjs` (Playwright/Chromium required). Set
+`MESSAGING_API_ONLY=1` to exercise the authenticated typed endpoints without
+a browser.
 
 This is a local native install milestone for [#33](https://github.com/soulsteads/soulsteads-agent-manager/issues/33),
-not the complete managed web UI installation. A distinct machine-policy
-**install** grant, authenticated one-use confirmation through the browser,
-native Workspace setup, configuration and independent readiness checks, and
-separately authorized user-service activation remain follow-up work.
+not the complete managed setup. Native Workspace setup, configuration,
+independent runtime readiness checks, separately authorized user-service
+activation, and remote support remain follow-up work.
 
 ## Approach for managed upgrades
 
