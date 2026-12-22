@@ -4,6 +4,7 @@ mod hermes_skillstore_plugin;
 mod skillstore_backup;
 use crate::{
     disk::{MachineReport, Sample, Store as StorageStore},
+    messaging_artifact::NativeProduct,
     node::Request as NodeRequest,
     owner,
     skillstore_install::{
@@ -43,8 +44,7 @@ struct Manager {
     container_readers: Semaphore,
     discovery_readers: Semaphore,
     install_readers: Arc<Semaphore>,
-    messaging_reviews:
-        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, PendingMessagingReview>>,
+    native_reviews: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, PendingNativeReview>>,
     backup: skillstore_backup::BackupState,
     plugin_reviews: hermes_skillstore_plugin::Reviews,
     journal: std::sync::Mutex<crate::journal::Journal>,
@@ -72,25 +72,26 @@ struct InstallConfirmation {
     ticket: uuid::Uuid,
 }
 
-struct PendingMessagingReview {
+struct PendingNativeReview {
     owner_hash: String,
     node: String,
     expires: std::time::Instant,
-    review: crate::node::MessagingReview,
+    product: NativeProduct,
+    review: crate::node::NativeReview,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessagingPreview {}
+struct NativePreview {}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessagingConfirmation {
+struct NativeConfirmation {
     ticket: uuid::Uuid,
     release: String,
 }
 
-fn messaging_owner(app: &App, headers: &axum::http::HeaderMap) -> Result<String, Code> {
+fn native_owner(app: &App, headers: &axum::http::HeaderMap) -> Result<String, Code> {
     let token = owner_token(headers).ok_or(Code::UNAUTHORIZED)?;
     let setup = owner::setup(&app.root).map_err(storage_error)?;
     if !session_active(app, token, setup) {
@@ -99,12 +100,12 @@ fn messaging_owner(app: &App, headers: &axum::http::HeaderMap) -> Result<String,
     Ok(token.to_owned())
 }
 
-fn messaging_owner_hash(token: &str) -> String {
+fn native_owner_hash(token: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
-fn messaging_local_policy(app: &App, node: &str) -> Result<PathBuf, Code> {
+fn native_local_policy(app: &App, node: &str) -> Result<PathBuf, Code> {
     let machine = app
         .fleet
         .machine
@@ -121,11 +122,29 @@ async fn messaging_install_preview(
     State(app): State<App>,
     headers: axum::http::HeaderMap,
     axum::extract::Path(node): axum::extract::Path<String>,
-    Json(_): Json<MessagingPreview>,
+    Json(_): Json<NativePreview>,
 ) -> Result<Json<Value>, Code> {
-    let owner = messaging_owner(&app, &headers)?;
-    let owner_hash = messaging_owner_hash(&owner);
-    let policy = messaging_local_policy(&app, &node)?;
+    native_install_preview_inner(app, headers, node, NativeProduct::Messaging).await
+}
+
+async fn native_install_preview(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path((node, product)): axum::extract::Path<(String, NativeProduct)>,
+    Json(_): Json<NativePreview>,
+) -> Result<Json<Value>, Code> {
+    native_install_preview_inner(app, headers, node, product).await
+}
+
+async fn native_install_preview_inner(
+    app: App,
+    headers: axum::http::HeaderMap,
+    node: String,
+    product: NativeProduct,
+) -> Result<Json<Value>, Code> {
+    let owner = native_owner(&app, &headers)?;
+    let owner_hash = native_owner_hash(&owner);
+    let policy = native_local_policy(&app, &node)?;
     let permit = app
         .install_readers
         .clone()
@@ -134,16 +153,19 @@ async fn messaging_install_preview(
     let target = node.clone();
     let review = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::node::review_local_messaging_install(&policy, &target)
+        crate::node::review_local_native_install(&policy, &target, product)
     })
     .await
     .map_err(storage_error)?
     .map_err(|_| Code::CONFLICT)?;
-    messaging_owner(&app, &headers)?;
-    let mut reviews = app.messaging_reviews.lock().map_err(storage_error)?;
+    native_owner(&app, &headers)?;
+    let mut reviews = app.native_reviews.lock().map_err(storage_error)?;
     let now = std::time::Instant::now();
     reviews.retain(|_, pending| {
-        pending.expires > now && (pending.owner_hash != owner_hash || pending.node != node)
+        pending.expires > now
+            && (pending.owner_hash != owner_hash
+                || pending.node != node
+                || pending.product != product)
     });
     if reviews.len() >= 32 {
         return Err(Code::TOO_MANY_REQUESTS);
@@ -152,21 +174,22 @@ async fn messaging_install_preview(
     let sha = review.binding.archive_sha256.clone();
     reviews.insert(
         ticket,
-        PendingMessagingReview {
+        PendingNativeReview {
             owner_hash,
             node,
+            product,
             expires: now + std::time::Duration::from_secs(300),
             review,
         },
     );
     Ok(Json(
-        json!({"ticket": ticket, "release":"v0.7.0", "archive_sha256": sha}),
+        json!({"ticket": ticket, "release":product.version(), "archive_sha256": sha}),
     ))
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessagingCancel {
+struct NativeCancel {
     ticket: uuid::Uuid,
 }
 
@@ -174,13 +197,35 @@ async fn messaging_install_cancel(
     State(app): State<App>,
     headers: axum::http::HeaderMap,
     axum::extract::Path(node): axum::extract::Path<String>,
-    Json(cancel): Json<MessagingCancel>,
+    Json(cancel): Json<NativeCancel>,
 ) -> Result<Json<Value>, Code> {
-    let token = messaging_owner(&app, &headers)?;
-    messaging_local_policy(&app, &node)?;
-    let mut reviews = app.messaging_reviews.lock().map_err(storage_error)?;
+    native_install_cancel_inner(app, headers, node, NativeProduct::Messaging, cancel).await
+}
+
+async fn native_install_cancel(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path((node, product)): axum::extract::Path<(String, NativeProduct)>,
+    Json(cancel): Json<NativeCancel>,
+) -> Result<Json<Value>, Code> {
+    native_install_cancel_inner(app, headers, node, product, cancel).await
+}
+
+async fn native_install_cancel_inner(
+    app: App,
+    headers: axum::http::HeaderMap,
+    node: String,
+    product: NativeProduct,
+    cancel: NativeCancel,
+) -> Result<Json<Value>, Code> {
+    let token = native_owner(&app, &headers)?;
+    native_local_policy(&app, &node)?;
+    let mut reviews = app.native_reviews.lock().map_err(storage_error)?;
     let expected = reviews.get(&cancel.ticket).ok_or(Code::CONFLICT)?;
-    if expected.node != node || expected.owner_hash != messaging_owner_hash(&token) {
+    if expected.node != node
+        || expected.product != product
+        || expected.owner_hash != native_owner_hash(&token)
+    {
         return Err(Code::CONFLICT);
     }
     reviews.remove(&cancel.ticket);
@@ -191,24 +236,46 @@ async fn messaging_install_confirm(
     State(app): State<App>,
     headers: axum::http::HeaderMap,
     axum::extract::Path(node): axum::extract::Path<String>,
-    Json(confirm): Json<MessagingConfirmation>,
+    Json(confirm): Json<NativeConfirmation>,
 ) -> Result<Json<Value>, Code> {
-    let token = messaging_owner(&app, &headers)?;
-    if confirm.release != "v0.7.0" || confirm.ticket.is_nil() {
+    native_install_confirm_inner(app, headers, node, NativeProduct::Messaging, confirm).await
+}
+
+async fn native_install_confirm(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path((node, product)): axum::extract::Path<(String, NativeProduct)>,
+    Json(confirm): Json<NativeConfirmation>,
+) -> Result<Json<Value>, Code> {
+    native_install_confirm_inner(app, headers, node, product, confirm).await
+}
+
+async fn native_install_confirm_inner(
+    app: App,
+    headers: axum::http::HeaderMap,
+    node: String,
+    product: NativeProduct,
+    confirm: NativeConfirmation,
+) -> Result<Json<Value>, Code> {
+    let token = native_owner(&app, &headers)?;
+    if confirm.release != product.version() || confirm.ticket.is_nil() {
         return Err(Code::BAD_REQUEST);
     }
-    let policy = messaging_local_policy(&app, &node)?;
+    let policy = native_local_policy(&app, &node)?;
     let permit = app
         .install_readers
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::TOO_MANY_REQUESTS)?;
     let pending = {
-        let mut reviews = app.messaging_reviews.lock().map_err(storage_error)?;
+        let mut reviews = app.native_reviews.lock().map_err(storage_error)?;
         let now = std::time::Instant::now();
         reviews.retain(|_, pending| pending.expires > now);
         let expected = reviews.get(&confirm.ticket).ok_or(Code::CONFLICT)?;
-        if expected.node != node || expected.owner_hash != messaging_owner_hash(&token) {
+        if expected.node != node
+            || expected.product != product
+            || expected.owner_hash != native_owner_hash(&token)
+        {
             return Err(Code::CONFLICT);
         }
         // Consume exactly once before dispatch. A lost response never reuses it.
@@ -216,14 +283,14 @@ async fn messaging_install_confirm(
     };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::node::confirm_local_messaging_install(&policy, &node, &pending.review, || {
+        crate::node::confirm_local_native_install(&policy, &node, product, &pending.review, || {
             ensure!(
                 owner::setup(&app.root).is_ok_and(|mode| session_active(&app, &token, mode)),
                 "owner session ended before publication"
             );
             ensure!(
                 std::time::Instant::now() < pending.expires,
-                "Messaging install review expired"
+                "native install review expired"
             );
             Ok(())
         })
@@ -239,6 +306,21 @@ async fn messaging_install_confirm(
 async fn messaging_install_status(
     State(app): State<App>,
     axum::extract::Path(node): axum::extract::Path<String>,
+) -> Result<Json<crate::messaging_artifact::Status>, Code> {
+    native_install_status_inner(app, node, NativeProduct::Messaging).await
+}
+
+async fn native_install_status(
+    State(app): State<App>,
+    axum::extract::Path((node, product)): axum::extract::Path<(String, NativeProduct)>,
+) -> Result<Json<crate::messaging_artifact::Status>, Code> {
+    native_install_status_inner(app, node, product).await
+}
+
+async fn native_install_status_inner(
+    app: App,
+    node: String,
+    product: NativeProduct,
 ) -> Result<Json<crate::messaging_artifact::Status>, Code> {
     let machine = app
         .fleet
@@ -258,7 +340,7 @@ async fn messaging_install_status(
         .map_err(|_| Code::TOO_MANY_REQUESTS)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::node::messaging_install_status(&policy, &node)
+        crate::node::native_install_status(&policy, &node, product)
     })
     .await
     .map_err(storage_error)?
@@ -575,6 +657,7 @@ async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response 
             || path == "/api/vault"
             || path.starts_with("/api/skillstore-backup/")
             || path.starts_with("/api/messaging-install/")
+            || path.starts_with("/api/native-install/")
             || path.starts_with("/api/containers/")
             || path.starts_with("/api/app-login/")
             || path == "/api/machine-enrollments");
@@ -981,7 +1064,7 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         container_readers: Semaphore::new(2),
         discovery_readers: Semaphore::new(2),
         install_readers: Arc::new(Semaphore::new(2)),
-        messaging_reviews: std::sync::Mutex::new(std::collections::HashMap::new()),
+        native_reviews: std::sync::Mutex::new(std::collections::HashMap::new()),
         backup: skillstore_backup::BackupState::new(),
         plugin_reviews: hermes_skillstore_plugin::Reviews::default(),
     });
@@ -1176,6 +1259,22 @@ pub async fn serve(root: PathBuf, port: u16) -> Result<()> {
         .route(
             "/api/messaging-install/{node}/cancel",
             post(messaging_install_cancel),
+        )
+        .route(
+            "/api/native-install/{node}/{product}",
+            get(native_install_status),
+        )
+        .route(
+            "/api/native-install/{node}/{product}/preview",
+            post(native_install_preview),
+        )
+        .route(
+            "/api/native-install/{node}/{product}/confirm",
+            post(native_install_confirm),
+        )
+        .route(
+            "/api/native-install/{node}/{product}/cancel",
+            post(native_install_cancel),
         )
         .route("/api/act", axum::routing::post(act))
         .route("/api/history", get(history))

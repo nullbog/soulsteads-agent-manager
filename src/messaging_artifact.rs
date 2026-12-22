@@ -1,12 +1,73 @@
-//! Local, owner-invoked Messaging archive verification and staged installation.
+//! Local, owner-invoked verification and staged native product installation.
 //! No network, remote requests, service control, or activation.
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
+/// Supported local products with reviewed official Linux release artifacts.
+/// No caller-provided URL, executable, member name or destination leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NativeProduct {
+    Messaging,
+    Workboard,
+    Router,
+    Harness,
+    Gateway,
+    Forge,
+    Computer,
+}
+
+impl NativeProduct {
+    pub(crate) fn version(self) -> &'static str {
+        match self {
+            Self::Messaging => "v0.7.0",
+            Self::Workboard => "v0.5.0",
+            Self::Router | Self::Forge => "v0.4.0",
+            Self::Harness | Self::Gateway | Self::Computer => "v0.2.0",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Messaging => "soulsteads-agent-messaging-v0.7.0",
+            Self::Workboard => "soulsteads-agent-workboard-v0.5.0",
+            Self::Router => "soulsteads-model-router-v0.4.0",
+            Self::Harness => "soulsteads-agent-harness-v0.2.0",
+            Self::Gateway => "soulsteads-agent-gateway-v0.2.0",
+            Self::Forge => "soulsteads-agent-forge-v0.4.0",
+            Self::Computer => "soulsteads-agent-computer-v0.2.0",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn binary(self) -> &'static str {
+        match self {
+            Self::Messaging => "soulsteads-messaging",
+            Self::Workboard => "soulsteads-workboard",
+            Self::Router => "soulsteads-router",
+            Self::Harness => "soulsteads-harness",
+            Self::Gateway => "soulsteads-agent-gateway",
+            Self::Forge => "soulsteads-forge",
+            Self::Computer => "agent-computer",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn glibc_minor(self) -> u32 {
+        match self {
+            Self::Router => 34,
+            Self::Gateway => 38,
+            Self::Messaging | Self::Workboard | Self::Harness | Self::Forge | Self::Computer => 39,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Release {
+    product: NativeProduct,
     asset: &'static str,
     sha256: &'static str,
     bytes: u64,
@@ -14,9 +75,10 @@ struct Release {
     member: &'static str,
 }
 
-// Pin reviewed asset metadata from the official v0.7.0 release. Do not infer
+// Pin reviewed asset metadata from each official release. Do not infer
 // trust from a checksum supplied alongside an arbitrary file.
 const X86_64: Release = Release {
+    product: NativeProduct::Messaging,
     asset: "soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz",
     sha256: "700fc449de731091f72675c21985e68a0847ce11c74e040301b8b49a72d42275",
     bytes: 40_828_991,
@@ -24,6 +86,7 @@ const X86_64: Release = Release {
     member: "soulsteads-agent-messaging-linux-x86_64/soulsteads-messaging",
 };
 const AARCH64: Release = Release {
+    product: NativeProduct::Messaging,
     asset: "soulsteads-agent-messaging-v0.7.0-linux-aarch64.tar.gz",
     sha256: "0165108b622331833ca8f58ad2670880b4e03433f4ca31fcf4dd3bef1e89816f",
     bytes: 41_428_921,
@@ -31,15 +94,125 @@ const AARCH64: Release = Release {
     member: "soulsteads-agent-messaging-linux-aarch64/soulsteads-messaging",
 };
 
-fn target() -> Result<Release> {
+const WORKBOARD_X86_64: Release = Release {
+    product: NativeProduct::Workboard,
+    asset: "soulsteads-agent-workboard-linux-x86_64.tar.gz",
+    sha256: "24df7ab7f52292b6a3bcff2b7483242bde33898a4f176368b05e63d3fe688a01",
+    bytes: 4_361_986,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-agent-workboard-linux-x86_64/soulsteads-workboard",
+};
+const WORKBOARD_AARCH64: Release = Release {
+    product: NativeProduct::Workboard,
+    asset: "soulsteads-agent-workboard-linux-aarch64.tar.gz",
+    sha256: "37040782860d1331c3d303fac9b14ec9f10213a7c7238e887b7f23667b079f29",
+    bytes: 4_334_375,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-agent-workboard-linux-aarch64/soulsteads-workboard",
+};
+const ROUTER_X86_64: Release = Release {
+    product: NativeProduct::Router,
+    asset: "soulsteads-model-router-linux-x86_64.tar.gz",
+    sha256: "4ae3759de6bf6fbe5d66047978ea5d9508adbf86e270042d8dc62b013d2aef4c",
+    bytes: 7_121_147,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-model-router-linux-x86_64/soulsteads-router",
+};
+const ROUTER_AARCH64: Release = Release {
+    product: NativeProduct::Router,
+    asset: "soulsteads-model-router-linux-aarch64.tar.gz",
+    sha256: "129e8bc2813c964291686e69a2beb70d079284d90b8a148a7f6096b596545e07",
+    bytes: 7_128_699,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-model-router-linux-aarch64/soulsteads-router",
+};
+const HARNESS_X86_64: Release = Release {
+    product: NativeProduct::Harness,
+    asset: "soulsteads-harness-0.2.0-linux-amd64.tar.gz",
+    sha256: "7e5fc14a871b8119b8a6269049757813a1dd38e39c17e2439dea3700b6bb7e91",
+    bytes: 15_527_912,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-harness",
+};
+const HARNESS_AARCH64: Release = Release {
+    product: NativeProduct::Harness,
+    asset: "soulsteads-harness-0.2.0-linux-arm64.tar.gz",
+    sha256: "ac4f7288a22f0f80e2e7c174249d0fc8f1c60d64c9afd223793825833cd96bc9",
+    bytes: 14_657_987,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-harness",
+};
+const GATEWAY_X86_64: Release = Release {
+    product: NativeProduct::Gateway,
+    asset: "soulsteads-agent-gateway-linux-x86_64.tar.gz",
+    sha256: "4dfe628f08166abbeeb8fb5f68215ff0eb6e481d32e3700d4f14a3013c59d4dd",
+    bytes: 8_429_398,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-agent-gateway-linux-x86_64/soulsteads-agent-gateway",
+};
+const GATEWAY_AARCH64: Release = Release {
+    product: NativeProduct::Gateway,
+    asset: "soulsteads-agent-gateway-linux-aarch64.tar.gz",
+    sha256: "32f12a6e0819f5f11a2a981655e8c5806429cbdff4efeb9a11946c9fcdcc5698",
+    bytes: 8_484_826,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-agent-gateway-linux-aarch64/soulsteads-agent-gateway",
+};
+const FORGE_X86_64: Release = Release {
+    product: NativeProduct::Forge,
+    asset: "soulsteads-agent-forge-linux-x86_64.tar.gz",
+    sha256: "9100dfbe1f1452fe43e4f156d0d1dc4954677692df93dd9eb91b008a48003e4c",
+    bytes: 18_008_208,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-agent-forge-linux-x86_64/soulsteads-forge",
+};
+const FORGE_AARCH64: Release = Release {
+    product: NativeProduct::Forge,
+    asset: "soulsteads-agent-forge-linux-aarch64.tar.gz",
+    sha256: "3d32aae534e6abc7557885da057e48ec5f651bbd0ffa0ddc4d7fbc28fbd1a5d4",
+    bytes: 17_967_212,
+    #[cfg(target_os = "linux")]
+    member: "soulsteads-agent-forge-linux-aarch64/soulsteads-forge",
+};
+const COMPUTER_X86_64: Release = Release {
+    product: NativeProduct::Computer,
+    asset: "agent-computer-v0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+    sha256: "a501f4117998b9277d91cd9b36b9d16d1395931f4e0da7b5d940318b099909ce",
+    bytes: 2_299_962,
+    #[cfg(target_os = "linux")]
+    member: "agent-computer",
+};
+const COMPUTER_AARCH64: Release = Release {
+    product: NativeProduct::Computer,
+    asset: "agent-computer-v0.2.0-aarch64-unknown-linux-gnu.tar.gz",
+    sha256: "53a4e5ce698c5e56669bc999e1fb81ff7a76bad009315c2e11710adc48731b9f",
+    bytes: 2_217_279,
+    #[cfg(target_os = "linux")]
+    member: "agent-computer",
+};
+
+fn target(product: NativeProduct) -> Result<Release> {
     ensure!(
         std::env::consts::OS == "linux",
-        "Messaging archive preflight currently supports Linux only"
+        "Native archive preflight currently supports Linux only"
     );
-    match std::env::consts::ARCH {
-        "x86_64" => Ok(X86_64),
-        "aarch64" => Ok(AARCH64),
-        _ => anyhow::bail!("unsupported host architecture for Messaging archive preflight"),
+    use NativeProduct::*;
+    match (product, std::env::consts::ARCH) {
+        (Messaging, "x86_64") => Ok(X86_64),
+        (Messaging, "aarch64") => Ok(AARCH64),
+        (Workboard, "x86_64") => Ok(WORKBOARD_X86_64),
+        (Workboard, "aarch64") => Ok(WORKBOARD_AARCH64),
+        (Router, "x86_64") => Ok(ROUTER_X86_64),
+        (Router, "aarch64") => Ok(ROUTER_AARCH64),
+        (Harness, "x86_64") => Ok(HARNESS_X86_64),
+        (Harness, "aarch64") => Ok(HARNESS_AARCH64),
+        (Gateway, "x86_64") => Ok(GATEWAY_X86_64),
+        (Gateway, "aarch64") => Ok(GATEWAY_AARCH64),
+        (Forge, "x86_64") => Ok(FORGE_X86_64),
+        (Forge, "aarch64") => Ok(FORGE_AARCH64),
+        (Computer, "x86_64") => Ok(COMPUTER_X86_64),
+        (Computer, "aarch64") => Ok(COMPUTER_AARCH64),
+        _ => anyhow::bail!("unsupported host architecture for native archive preflight"),
     }
 }
 
@@ -56,7 +229,7 @@ pub struct Inspection {
 }
 
 pub fn inspect(archive: &Path) -> Result<Inspection> {
-    inspect_expected(archive, target()?)
+    inspect_expected(archive, target(NativeProduct::Messaging)?)
 }
 
 fn inspect_expected(archive: &Path, release: Release) -> Result<Inspection> {
@@ -75,7 +248,7 @@ fn read_verified(archive: &Path, release: Release) -> Result<(Inspection, Vec<u8
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(archive)
-        .context("unable to open local Messaging archive")?;
+        .context("unable to open local native archive")?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "archive must be a regular file");
     ensure!(
@@ -107,7 +280,7 @@ fn read_verified(archive: &Path, release: Release) -> Result<(Inspection, Vec<u8
     );
     Ok((
         Inspection {
-            release: "v0.7.0",
+            release: release.product.version(),
             asset: release.asset,
             sha256,
             bytes: total,
@@ -120,8 +293,8 @@ fn read_verified(archive: &Path, release: Release) -> Result<(Inspection, Vec<u8
     ))
 }
 
-/// Host-owner enrollment used only for local observation in the Manager UI.
-/// The grant does not allow install confirmation or service control.
+/// Exact host-owner native archive enrollment. Install and observation grants
+/// are distinct and neither permits service control.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ObservationPolicy {
@@ -140,7 +313,7 @@ impl ObservationPolicy {
                 && self.root.is_absolute()
                 && !self.archive.starts_with(&self.root)
                 && !self.root.starts_with(&self.archive),
-            "Messaging install observation requires an explicit grant and separate absolute paths"
+            "Native install observation requires an explicit grant and separate absolute paths"
         );
         Ok(())
     }
@@ -171,10 +344,14 @@ pub(crate) struct Status {
 }
 
 impl Status {
-    pub(crate) fn new(outcome: Observation, archive_sha256: Option<&'static str>) -> Self {
+    pub(crate) fn new(
+        product: NativeProduct,
+        outcome: Observation,
+        archive_sha256: Option<&'static str>,
+    ) -> Self {
         Self {
             outcome,
-            release: "v0.7.0",
+            release: product.version(),
             archive_sha256,
             runtime_checked: false,
             install_granted: false,
@@ -182,9 +359,9 @@ impl Status {
     }
 }
 
-pub(crate) fn observe(policy: &ObservationPolicy) -> Status {
-    let Ok(release) = target() else {
-        return Status::new(Observation::Unavailable, None);
+pub(crate) fn observe(product: NativeProduct, policy: &ObservationPolicy) -> Status {
+    let Ok(release) = target(product) else {
+        return Status::new(product, Observation::Unavailable, None);
     };
     #[cfg(target_os = "linux")]
     {
@@ -193,12 +370,13 @@ pub(crate) fn observe(policy: &ObservationPolicy) -> Status {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (policy, release);
-        Status::new(Observation::Unavailable, None)
+        Status::new(product, Observation::Unavailable, None)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InstallBinding {
+    product: NativeProduct,
     root_dev: u64,
     root_ino: u64,
     root_uid: u32,
@@ -206,39 +384,52 @@ pub(crate) struct InstallBinding {
     pub(crate) archive_sha256: String,
 }
 
-pub(crate) fn review_install(policy: &ObservationPolicy) -> Result<InstallBinding> {
+pub(crate) fn review_install(
+    product: NativeProduct,
+    policy: &ObservationPolicy,
+) -> Result<InstallBinding> {
     ensure!(
         policy.install,
-        "Messaging install is not granted by the host owner"
+        "Native install is not granted by the host owner"
     );
     policy.validate()?;
     #[cfg(target_os = "linux")]
     {
-        local::review_install(policy)
+        local::review_install(product, policy)
     }
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("local Messaging installation currently supports Linux only")
+    {
+        let _ = product;
+        anyhow::bail!("local native installation currently supports Linux only")
+    }
 }
 
 pub(crate) fn confirm_install(
+    product: NativeProduct,
     policy: &ObservationPolicy,
     binding: &InstallBinding,
     recheck: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     ensure!(
         policy.install,
-        "Messaging install is not granted by the host owner"
+        "Native install is not granted by the host owner"
     );
     policy.validate()?;
     #[cfg(target_os = "linux")]
     {
-        local::install_reviewed(&policy.archive, &policy.root, Some(binding), recheck)?;
+        local::install_reviewed(
+            product,
+            &policy.archive,
+            &policy.root,
+            Some(binding),
+            recheck,
+        )?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (binding, recheck);
-        anyhow::bail!("local Messaging installation currently supports Linux only")
+        let _ = (product, binding, recheck);
+        anyhow::bail!("local native installation currently supports Linux only")
     }
 }
 
@@ -262,12 +453,12 @@ pub fn install(archive: &Path, root: &Path, confirm_release: &str) -> Result<Ins
     );
     #[cfg(target_os = "linux")]
     {
-        local::install_reviewed(archive, root, None, || Ok(()))
+        local::install_reviewed(NativeProduct::Messaging, archive, root, None, || Ok(()))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (archive, root);
-        anyhow::bail!("local Messaging installation currently supports Linux only")
+        anyhow::bail!("local native installation currently supports Linux only")
     }
 }
 
@@ -282,12 +473,10 @@ mod local {
         process::{Command, Stdio},
     };
 
-    const DIRECTORY: &str = "soulsteads-agent-messaging-v0.7.0";
-    const BINARY: &str = "soulsteads-messaging";
     const RECEIPT: &str = "install-receipt.json";
     const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
-    fn open_root(root: &Path) -> Result<(File, fs::Metadata)> {
+    fn open_root(product: NativeProduct, root: &Path) -> Result<(File, fs::Metadata)> {
         ensure!(
             crate::policy_edit::owner_uid() != 0,
             "run as the host owner, not root"
@@ -307,15 +496,20 @@ mod local {
             "use an owned private install parent (0700)"
         );
         ensure!(same_directory(root, &parent)?, "install parent changed");
-        match fs::symlink_metadata(root.join(DIRECTORY)) {
+        match fs::symlink_metadata(root.join(product.directory())) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             _ => anyhow::bail!("destination exists or cannot be inspected"),
         }
         Ok((root_file, parent))
     }
 
-    fn binding(parent: &fs::Metadata, archive_sha256: String) -> InstallBinding {
+    fn binding(
+        product: NativeProduct,
+        parent: &fs::Metadata,
+        archive_sha256: String,
+    ) -> InstallBinding {
         InstallBinding {
+            product,
             root_dev: parent.dev(),
             root_ino: parent.ino(),
             root_uid: parent.uid(),
@@ -324,10 +518,13 @@ mod local {
         }
     }
 
-    pub(super) fn review_install(policy: &ObservationPolicy) -> Result<InstallBinding> {
-        let release = target()?;
-        check_glibc()?;
-        let (_root_file, parent) = open_root(&policy.root)?;
+    pub(super) fn review_install(
+        product: NativeProduct,
+        policy: &ObservationPolicy,
+    ) -> Result<InstallBinding> {
+        let release = target(product)?;
+        check_glibc(product)?;
+        let (_root_file, parent) = open_root(product, &policy.root)?;
         ensure!(
             fs::canonicalize(&policy.archive)? == policy.archive,
             "archive path must be canonical"
@@ -337,18 +534,19 @@ mod local {
             same_directory(&policy.root, &parent)?,
             "install parent changed"
         );
-        Ok(binding(&parent, inspection.sha256))
+        Ok(binding(product, &parent, inspection.sha256))
     }
 
     pub(super) fn install_reviewed(
+        product: NativeProduct,
         archive: &Path,
         root: &Path,
         expected: Option<&InstallBinding>,
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<InstallReceipt> {
-        let release = target()?;
-        check_glibc()?;
-        let (root_file, parent) = open_root(root)?;
+        let release = target(product)?;
+        check_glibc(product)?;
+        let (root_file, parent) = open_root(product, root)?;
         if expected.is_some() {
             ensure!(
                 fs::canonicalize(archive)? == archive,
@@ -357,12 +555,13 @@ mod local {
         }
         let (inspection, data) = read_verified(archive, release)?;
         ensure!(
-            expected
-                .is_none_or(|reviewed| *reviewed == binding(&parent, inspection.sha256.clone())),
+            expected.is_none_or(
+                |reviewed| *reviewed == binding(product, &parent, inspection.sha256.clone())
+            ),
             "reviewed root or archive differs"
         );
         let stage = tempfile::Builder::new()
-            .prefix(".messaging-install-")
+            .prefix(".native-install-")
             .tempdir_in(root)?;
         ensure!(
             same_directory(root, &parent)?,
@@ -373,17 +572,9 @@ mod local {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(stage.path().join(BINARY))?;
+            .open(stage.path().join(product.binary()))?;
         extract_member(&data, release.member, &mut binary)?;
-        commit(
-            root,
-            &root_file,
-            &parent,
-            stage,
-            binary,
-            &inspection.sha256,
-            recheck,
-        )
+        commit(root, &root_file, &parent, stage, binary, release, recheck)
     }
 
     #[derive(serde::Deserialize)]
@@ -401,13 +592,14 @@ mod local {
     }
 
     pub(super) fn observe(policy: &ObservationPolicy, release: Release) -> Status {
+        let product = release.product;
         if policy.validate().is_err()
             || fs::canonicalize(&policy.root).ok().as_deref() != Some(policy.root.as_path())
             || crate::owner::private_root(&policy.root).is_err()
         {
-            return Status::new(Observation::Unavailable, None);
+            return Status::new(product, Observation::Unavailable, None);
         }
-        let installed = policy.root.join(DIRECTORY);
+        let installed = policy.root.join(product.directory());
         match fs::symlink_metadata(&installed) {
             Ok(_) => {
                 // Receipt matching is distinct from proving package provenance
@@ -417,22 +609,22 @@ mod local {
                 } else {
                     Observation::ExistingUnverified
                 };
-                Status::new(outcome, None)
+                Status::new(product, outcome, None)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if fs::canonicalize(&policy.archive).ok().as_deref()
                     != Some(policy.archive.as_path())
                     || inspect_expected(&policy.archive, release).is_err()
                 {
-                    Status::new(Observation::ArchiveRejected, None)
+                    Status::new(product, Observation::ArchiveRejected, None)
                 } else {
                     let mut status =
-                        Status::new(Observation::ArchiveVerified, Some(release.sha256));
+                        Status::new(product, Observation::ArchiveVerified, Some(release.sha256));
                     status.install_granted = policy.install;
                     status
                 }
             }
-            Err(_) => Status::new(Observation::Unavailable, None),
+            Err(_) => Status::new(product, Observation::Unavailable, None),
         }
     }
 
@@ -457,7 +649,7 @@ mod local {
         ensure!(receipt.metadata()?.len() <= 4096, "receipt too large");
         let stored: StoredReceipt = serde_json::from_reader(receipt.take(4097))?;
         ensure!(
-            stored.release == "v0.7.0"
+            stored.release == release.product.version()
                 && stored.archive_sha256 == release.sha256
                 && stored.install_directory == installed
                 && stored.archive_verified
@@ -466,11 +658,11 @@ mod local {
                 && !stored.service_started,
             "wrong installation receipt"
         );
-        let mut binary = open(BINARY, 0o700)?;
+        let mut binary = open(release.product.binary(), 0o700)?;
         Ok(binary_digest(&mut binary)? == (stored.binary_sha256, stored.binary_bytes))
     }
 
-    fn check_glibc() -> Result<()> {
+    fn check_glibc(product: NativeProduct) -> Result<()> {
         let output = Command::new("/usr/bin/getconf")
             .arg("GNU_LIBC_VERSION")
             .env_clear()
@@ -484,8 +676,10 @@ mod local {
         let major: u32 = major.parse()?;
         let minor: u32 = minor.parse()?;
         ensure!(
-            output.status.success() && (major > 2 || (major == 2 && minor >= 39)),
-            "Messaging requires glibc 2.39 or newer"
+            output.status.success()
+                && (major > 2 || (major == 2 && minor >= product.glibc_minor())),
+            "native release requires glibc 2.{} or newer",
+            product.glibc_minor()
         );
         Ok(())
     }
@@ -514,7 +708,7 @@ mod local {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("start system tar for official Messaging archive")?;
+            .context("start system tar for official native archive")?;
         let mut stdout = child
             .stdout
             .take()
@@ -529,7 +723,7 @@ mod local {
         }
         ensure!(
             child.wait()?.success(),
-            "expected Messaging archive member could not be extracted"
+            "expected native archive member could not be extracted"
         );
         Ok(())
     }
@@ -558,19 +752,20 @@ mod local {
         parent: &fs::Metadata,
         stage: tempfile::TempDir,
         mut binary: File,
-        archive_sha256: &str,
+        release: Release,
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<InstallReceipt> {
+        let product = release.product;
         fs::set_permissions(stage.path(), Permissions::from_mode(0o700))?;
         let (binary_sha256, binary_bytes) = binary_digest(&mut binary)?;
         binary.set_permissions(Permissions::from_mode(0o700))?;
         binary.sync_all()?;
         let receipt = InstallReceipt {
-            release: "v0.7.0",
-            archive_sha256: archive_sha256.to_owned(),
+            release: product.version(),
+            archive_sha256: release.sha256.to_owned(),
             binary_sha256,
             binary_bytes,
-            install_directory: root.join(DIRECTORY),
+            install_directory: root.join(product.directory()),
             archive_verified: true,
             installed: true,
             runtime_checked: false,
@@ -601,7 +796,7 @@ mod local {
             root_file,
             stage_name,
             root_file,
-            DIRECTORY,
+            product.directory(),
             RenameFlags::NOREPLACE,
         )
         .context("install not published; destination may already exist")?;
@@ -617,7 +812,7 @@ mod local {
         let mut readback = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(receipt.install_directory.join(BINARY))
+            .open(receipt.install_directory.join(product.binary()))
             .context("installation published; inspect receipt before retrying")?;
         let metadata = readback.metadata()?;
         ensure!(
@@ -693,14 +888,15 @@ mod local {
             fs::set_permissions(root.path(), Permissions::from_mode(0o700))?;
             let root_file = File::open(root.path())?;
             let parent = root_file.metadata()?;
-            let commit_fixture = |bytes: &[u8]| -> Result<InstallReceipt> {
+            let commit_fixture = |release: Release, bytes: &[u8]| -> Result<InstallReceipt> {
+                let product = release.product;
                 let stage = tempfile::tempdir_in(root.path())?;
                 let mut binary = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(stage.path().join(BINARY))?;
+                    .open(stage.path().join(product.binary()))?;
                 binary.write_all(bytes)?;
                 commit(
                     root.path(),
@@ -708,29 +904,49 @@ mod local {
                     &parent,
                     stage,
                     binary,
-                    X86_64.sha256,
+                    release,
                     || Ok(()),
                 )
             };
-            let receipt = commit_fixture(b"test binary")?;
+            let product = NativeProduct::Messaging;
+            let receipt = commit_fixture(X86_64, b"test binary")?;
             assert!(!receipt.runtime_checked);
             assert!(!receipt.service_started);
             assert_eq!(
-                fs::read(receipt.install_directory.join(BINARY))?,
+                fs::read(receipt.install_directory.join(product.binary()))?,
                 b"test binary"
             );
             let receipt_before = fs::read(receipt.install_directory.join(RECEIPT))?;
             assert!(receipt_matches(&receipt.install_directory, X86_64)?);
-            assert!(commit_fixture(b"different binary").is_err());
+            assert!(commit_fixture(X86_64, b"different binary").is_err());
             assert_eq!(
-                fs::read(receipt.install_directory.join(BINARY))?,
+                fs::read(receipt.install_directory.join(product.binary()))?,
                 b"test binary"
             );
             assert_eq!(
                 fs::read(receipt.install_directory.join(RECEIPT))?,
                 receipt_before
             );
-            fs::write(receipt.install_directory.join(BINARY), b"tampered")?;
+            for release in [
+                WORKBOARD_X86_64,
+                ROUTER_X86_64,
+                HARNESS_X86_64,
+                GATEWAY_X86_64,
+                FORGE_X86_64,
+                COMPUTER_X86_64,
+            ] {
+                let other = commit_fixture(release, b"other product binary")?;
+                assert_ne!(other.install_directory, receipt.install_directory);
+                assert_eq!(other.release, release.product.version());
+                assert!(receipt_matches(&other.install_directory, release)?);
+                assert!(receipt_matches(&other.install_directory, X86_64).is_err());
+                assert!(commit_fixture(release, b"replacement").is_err());
+            }
+            assert!(receipt_matches(&receipt.install_directory, X86_64)?);
+            fs::write(
+                receipt.install_directory.join(product.binary()),
+                b"tampered",
+            )?;
             assert!(!receipt_matches(&receipt.install_directory, X86_64)?);
             Ok(())
         }
@@ -743,6 +959,7 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     const TEST_RELEASE: Release = Release {
+        product: NativeProduct::Messaging,
         asset: "fixture.tar.gz",
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         bytes: 3,

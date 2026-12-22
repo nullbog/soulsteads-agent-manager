@@ -8,11 +8,12 @@ The **Software** view shows official releases, installation guides, and the reso
 | --- | --- |
 | Find a release or installer | Open the product’s official release or installation guide. Follow that product’s instructions on the selected machine. |
 | Manage an existing service | Inspect an exact enrollment. Start, stop, or restart existing Linux user services when the owner explicitly granted control. |
+| Install a staged native release | Review and confirm a pinned local Linux archive for Messaging, Workboard, Model Router, Harness, Gateway, Forge, or Agent Computer. Package only; configuration and service startup are separate. |
 | Install Skillstore | Open the managed native Linux installer. The host owner must approve and stage the exact supported artifact; Manager previews the install before confirming it. This is not a general installer for the stable Python package. |
 | Upgrade a managed native Skillstore installation | [Review both executable digests](operations.md#upgrade-a-managed-native-skillstore-installation) on the selected Linux machine, then confirm while the exact user service is stopped. Manager keeps a private copy of the previous executable and preserves the registry and unit. The service stays stopped. |
 | Upgrade any other product | Use the product’s own package tools and upgrade instructions. The catalog does not execute or automate the upgrade. |
 
-The catalog works without contacting GitHub in the background. Its release snapshots cover twelve stable products and the separate Skillstore Rust preview. ACP, Agent Computer, Chat Connector, and the Skillstore preview are release references without Manager enrollment or install controls. The **Latest release** link is the authoritative starting point for checking current stable versions and assets. The Rust preview links to its exact preview tag. Read release notes and prerequisites before changing a host.
+The catalog works without contacting GitHub in the background. Its release snapshots cover twelve stable products and the separate Skillstore Rust preview. ACP and Chat Connector are release references; Agent Computer has local binary installation controls but no service enrollment. The Skillstore preview uses its separate native installation workflow. The **Latest release** link is the authoritative starting point for checking current stable versions and assets. The Rust preview links to its exact preview tag. Read release notes and prerequisites before changing a host.
 
 ## Use the same controls over Vault SSH
 
@@ -100,6 +101,60 @@ This is a local native install milestone for [#33](https://github.com/soulsteads
 not the complete managed setup. Native Workspace setup, configuration,
 independent runtime readiness checks, separately authorized user-service
 activation, and remote support remain follow-up work.
+
+## Other local native installs
+
+The same owner-reviewed local install flow supports the following exact stable
+Linux release archives (x86-64 or ARM64). These are pinned binary-only installs,
+not package manager upgrades or runtime setup. Keep the full original verified
+archive and its license notices; do not treat the installed executable alone
+as an official redistribution bundle.
+
+| Product | Verified release | Minimum glibc | Installed executable |
+| --- | --- | --- | --- |
+| Workboard | [v0.5.0](https://github.com/soulsteads/soulsteads-agent-workboard/releases/tag/v0.5.0) | 2.39 | `soulsteads-workboard` |
+| Model Router | [v0.4.0](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.4.0) | 2.34 | `soulsteads-router` |
+| Harness | [v0.2.0](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.2.0) | 2.39 | `soulsteads-harness` |
+| Gateway | [v0.2.0](https://github.com/soulsteads/soulsteads-agent-gateway/releases/tag/v0.2.0) | 2.38 | `soulsteads-agent-gateway` |
+| Forge | [v0.4.0](https://github.com/soulsteads/soulsteads-agent-forge/releases/tag/v0.4.0) | 2.39 | `soulsteads-forge` |
+| Agent Computer | [v0.2.0](https://github.com/soulsteads/soulsteads-agent-computer/releases/tag/v0.2.0) | 2.39 | `agent-computer` |
+
+On the selected local machine, download each correct official archive into a
+separate staging directory. Review the release, then enroll the exact paths
+under the product key in the owner-controlled private node policy. For instance:
+
+```toml
+[native_install.workboard]
+inspect = true
+install = true
+archive = "/home/owner/downloads/soulsteads-agent-workboard-linux-x86_64.tar.gz"
+root = "/home/owner/native-installs"
+```
+
+Use `router`, `harness`, `gateway`, `forge` or `computer` for the other
+product keys and their own official archives. The parent directory can be
+shared; each product installs into a distinct fixed versioned child directory
+and has its own receipt. Messaging retains its existing
+`[messaging_install_observation]` enrollment for compatibility.
+A review ticket is bound to its specific product as well as the owner and
+machine; it cannot confirm another product. From the selected machine's
+Software card, check, review and explicitly confirm each installation.
+No product is configured or started by this operation.
+
+The optional actual-release fixture exercises the typed Manager endpoints and
+independent CLI version checks on a disposable Linux owner installation:
+set `WORKBOARD_ARCHIVE`, `ROUTER_ARCHIVE`, `HARNESS_ARCHIVE` and `MANAGER_BIN`,
+then `node tests/native-install.cjs`. Optionally supply `GATEWAY_ARCHIVE`,
+`FORGE_ARCHIVE` and `COMPUTER_ARCHIVE`. Add `NATIVE_BROWSER=1` to test Workboard
+confirmation through actual Chromium with Playwright.
+
+Stable Python products (Home and Skillstore) need a separate reviewed offline
+environment adapter, self-upgrade of Manager needs a separate recovery-safe
+workflow, and SDK source/library packages are not service installs. Follow
+their official guides. Existing Skillstore native preview management remains
+separate. New binary installations here do not create databases, manage
+credentials, configure model endpoints, create services, or verify running
+applications; full setup and remote install remain follow-up work.
 
 ## Approach for managed upgrades
 
