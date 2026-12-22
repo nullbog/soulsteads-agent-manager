@@ -128,6 +128,8 @@ pub(crate) struct ObservationPolicy {
     archive: std::path::PathBuf,
     root: std::path::PathBuf,
     inspect: bool,
+    #[serde(default)]
+    install: bool,
 }
 
 impl ObservationPolicy {
@@ -165,6 +167,7 @@ pub(crate) struct Status {
     pub release: &'static str,
     pub archive_sha256: Option<&'static str>,
     pub runtime_checked: bool,
+    pub install_granted: bool,
 }
 
 impl Status {
@@ -174,6 +177,7 @@ impl Status {
             release: "v0.7.0",
             archive_sha256,
             runtime_checked: false,
+            install_granted: false,
         }
     }
 }
@@ -190,6 +194,51 @@ pub(crate) fn observe(policy: &ObservationPolicy) -> Status {
     {
         let _ = (policy, release);
         Status::new(Observation::Unavailable, None)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallBinding {
+    root_dev: u64,
+    root_ino: u64,
+    root_uid: u32,
+    root_mode: u32,
+    pub(crate) archive_sha256: String,
+}
+
+pub(crate) fn review_install(policy: &ObservationPolicy) -> Result<InstallBinding> {
+    ensure!(
+        policy.install,
+        "Messaging install is not granted by the host owner"
+    );
+    policy.validate()?;
+    #[cfg(target_os = "linux")]
+    {
+        local::review_install(policy)
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("local Messaging installation currently supports Linux only")
+}
+
+pub(crate) fn confirm_install(
+    policy: &ObservationPolicy,
+    binding: &InstallBinding,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        policy.install,
+        "Messaging install is not granted by the host owner"
+    );
+    policy.validate()?;
+    #[cfg(target_os = "linux")]
+    {
+        local::install_reviewed(&policy.archive, &policy.root, Some(binding), recheck)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (binding, recheck);
+        anyhow::bail!("local Messaging installation currently supports Linux only")
     }
 }
 
@@ -213,7 +262,7 @@ pub fn install(archive: &Path, root: &Path, confirm_release: &str) -> Result<Ins
     );
     #[cfg(target_os = "linux")]
     {
-        local::install(archive, root)
+        local::install_reviewed(archive, root, None, || Ok(()))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -238,7 +287,7 @@ mod local {
     const RECEIPT: &str = "install-receipt.json";
     const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
-    pub(super) fn install(archive: &Path, root: &Path) -> Result<InstallReceipt> {
+    fn open_root(root: &Path) -> Result<(File, fs::Metadata)> {
         ensure!(
             crate::policy_edit::owner_uid() != 0,
             "run as the host owner, not root"
@@ -248,8 +297,6 @@ mod local {
             "choose an existing canonical absolute install parent (no symlinks)"
         );
         crate::owner::private_root(root)?;
-        let release = target()?;
-        check_glibc()?;
         let root_file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -259,7 +306,61 @@ mod local {
             parent.uid() == crate::policy_edit::owner_uid() && parent.mode() & 0o077 == 0,
             "use an owned private install parent (0700)"
         );
+        ensure!(same_directory(root, &parent)?, "install parent changed");
+        match fs::symlink_metadata(root.join(DIRECTORY)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => anyhow::bail!("destination exists or cannot be inspected"),
+        }
+        Ok((root_file, parent))
+    }
+
+    fn binding(parent: &fs::Metadata, archive_sha256: String) -> InstallBinding {
+        InstallBinding {
+            root_dev: parent.dev(),
+            root_ino: parent.ino(),
+            root_uid: parent.uid(),
+            root_mode: parent.mode(),
+            archive_sha256,
+        }
+    }
+
+    pub(super) fn review_install(policy: &ObservationPolicy) -> Result<InstallBinding> {
+        let release = target()?;
+        check_glibc()?;
+        let (_root_file, parent) = open_root(&policy.root)?;
+        ensure!(
+            fs::canonicalize(&policy.archive)? == policy.archive,
+            "archive path must be canonical"
+        );
+        let inspection = inspect_expected(&policy.archive, release)?;
+        ensure!(
+            same_directory(&policy.root, &parent)?,
+            "install parent changed"
+        );
+        Ok(binding(&parent, inspection.sha256))
+    }
+
+    pub(super) fn install_reviewed(
+        archive: &Path,
+        root: &Path,
+        expected: Option<&InstallBinding>,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<InstallReceipt> {
+        let release = target()?;
+        check_glibc()?;
+        let (root_file, parent) = open_root(root)?;
+        if expected.is_some() {
+            ensure!(
+                fs::canonicalize(archive)? == archive,
+                "archive path must be canonical"
+            );
+        }
         let (inspection, data) = read_verified(archive, release)?;
+        ensure!(
+            expected
+                .is_none_or(|reviewed| *reviewed == binding(&parent, inspection.sha256.clone())),
+            "reviewed root or archive differs"
+        );
         let stage = tempfile::Builder::new()
             .prefix(".messaging-install-")
             .tempdir_in(root)?;
@@ -274,7 +375,15 @@ mod local {
             .mode(0o600)
             .open(stage.path().join(BINARY))?;
         extract_member(&data, release.member, &mut binary)?;
-        commit(root, &root_file, &parent, stage, binary, &inspection.sha256)
+        commit(
+            root,
+            &root_file,
+            &parent,
+            stage,
+            binary,
+            &inspection.sha256,
+            recheck,
+        )
     }
 
     #[derive(serde::Deserialize)]
@@ -317,7 +426,10 @@ mod local {
                 {
                     Status::new(Observation::ArchiveRejected, None)
                 } else {
-                    Status::new(Observation::ArchiveVerified, Some(release.sha256))
+                    let mut status =
+                        Status::new(Observation::ArchiveVerified, Some(release.sha256));
+                    status.install_granted = policy.install;
+                    status
                 }
             }
             Err(_) => Status::new(Observation::Unavailable, None),
@@ -447,11 +559,10 @@ mod local {
         stage: tempfile::TempDir,
         mut binary: File,
         archive_sha256: &str,
+        recheck: impl FnOnce() -> Result<()>,
     ) -> Result<InstallReceipt> {
-        let (binary_sha256, binary_bytes) = binary_digest(&mut binary)?;
-        // tempfile directory mode can depend on the caller's umask. Keep the
-        // published version directory private as well as its parent and files.
         fs::set_permissions(stage.path(), Permissions::from_mode(0o700))?;
+        let (binary_sha256, binary_bytes) = binary_digest(&mut binary)?;
         binary.set_permissions(Permissions::from_mode(0o700))?;
         binary.sync_all()?;
         let receipt = InstallReceipt {
@@ -485,6 +596,7 @@ mod local {
             .context("missing staging directory name")?;
         // Publish binary and receipt together. Never replace an existing
         // destination, even if it appeared after inspection.
+        recheck()?;
         at::renameat_with(
             root_file,
             stage_name,
@@ -597,6 +709,7 @@ mod local {
                     stage,
                     binary,
                     X86_64.sha256,
+                    || Ok(()),
                 )
             };
             let receipt = commit_fixture(b"test binary")?;
