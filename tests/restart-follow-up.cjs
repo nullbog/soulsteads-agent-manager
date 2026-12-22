@@ -20,7 +20,12 @@ const before = {
 const after = { ...before, service: { ...before.service, pid: 101, invocation: "b".repeat(32) } };
 const profile = { ...base, id: "atlas-home", kind: "home", presence: "present", agents: ["atlas"] };
 const unrelated = { ...base, id: "unrelated-profile", kind: "hermes", presence: "present", agents: ["other"] };
-const machine = (resources) => [{ id: "lab", group: "demo", online: true, resources }];
+const noControl = { ...before, id: "read-only-chat", unit: "read-only-chat.service", actions: ["check"], agents: [] };
+const noObservation = { ...noControl, id: "unavailable-chat", unit: "unavailable-chat.service", service: null, actions: [] };
+const machine = (resources) => [
+  { id: "lab", hostname: "lab.example.test", group: "demo", transport: "local", online: true, resources: [...resources, noControl, noObservation] },
+  { id: "east", hostname: "east.example.test", group: "demo", transport: "ssh", online: true, resources: [{ ...before, id: "east-chat" }] },
+];
 
 async function exercise(browser, url, key, width) {
   const page = await browser.newPage({ viewport: { width, height: 850 } });
@@ -34,7 +39,9 @@ async function exercise(browser, url, key, width) {
   let actionGate;
   let next = { ...after, messaging_web_responded: false };
   const binding = { node: "lab", resource: "shared-chat", name: "Private chat", url: "http://127.0.0.1:3420/chat", embed: false };
-  await page.route("**/api/apps", r => r.fulfill({ json: [binding] }));
+  await page.route("**/api/apps", r => r.fulfill({
+    json: !inventoryFails && snapshot.some((m) => m.id === binding.node) ? [binding] : [],
+  }));
   await page.route("**/api/fleet", (r) => inventoryFails ? r.fulfill({ status: 503 }) : r.fulfill({ json: snapshot }));
   await page.route("**/api/act", async (r) => {
     const request = r.request().postDataJSON();
@@ -49,6 +56,55 @@ async function exercise(browser, url, key, width) {
   await page.getByLabel("Access key").fill(key);
   const button = (name) => page.getByRole("button", { name, exact: true });
   await button("Sign in").click();
+  await page.locator("#shell").waitFor();
+  if (await page.locator("#menu").isVisible()) await page.locator("#menu").click();
+  await button("Machines").click();
+  await button("Inspect machine lab").click();
+  await button("View services").click();
+  await page.getByRole("link", { name: "Set up service controls" }).waitFor();
+  assert.equal(await page.locator("#machine").inputValue(), "lab");
+  assert.equal(await page.getByRole("heading", { name: "east-chat", exact: true }).count(), 0);
+  const card = (id) => page.locator(".inventory-row").filter({
+    has: page.getByRole("heading", { name: id, exact: true }),
+  });
+  await card("read-only-chat").getByText("Service control was not offered by this machine. Check the node policy.").waitFor();
+  await card("unavailable-chat").getByText("The helper could not observe this user service. Check the unit and refresh.").waitFor();
+  assert.equal(await card("read-only-chat").getByRole("button", { name: "Restart", exact: true }).count(), 0);
+  assert.equal(await card("unavailable-chat").getByRole("button", { name: "Restart", exact: true }).count(), 0);
+
+  if (await page.locator("#menu").isVisible()) await page.locator("#menu").click();
+  await button("Machines").click();
+  await button("Inspect machine lab").click();
+  inventoryFails = true;
+  await button("Refresh").click();
+  await page.getByText("Inventory unavailable. Resource and service states unknown.", { exact: true }).waitFor();
+  await button("View services").click();
+  assert.equal(await page.locator("#machine").inputValue(), "lab", "retain the shortcut's machine without an inventory option");
+  assert.equal(await button("Restart").count(), 0);
+  snapshot = machine([before, profile, unrelated]).filter((m) => m.id === "east");
+  inventoryFails = false;
+  await button("Refresh").click();
+  await page.waitForFunction(() => !document.getElementById("refresh").disabled);
+  assert.equal(await page.locator("#machine").inputValue(), "lab");
+  assert.equal(await card("east-chat").count(), 0);
+  assert.equal(await button("Restart").count(), 0);
+  await page.goBack();
+  await page.getByRole("heading", { name: /^Machine:/ }).waitFor();
+  await button("Refresh").click();
+  await page.waitForFunction(() => !document.getElementById("refresh").disabled);
+  assert.equal(await page.locator("#machine option[value=lab]").count(), 0);
+  await page.goForward();
+  await page.getByRole("link", { name: "Set up service controls" }).waitFor();
+  assert.equal(await page.locator("#machine").inputValue(), "lab", "restore the scoped Services history entry");
+  assert.equal(await card("east-chat").count(), 0);
+  assert.equal(await button("Restart").count(), 0);
+  snapshot = machine([before, profile, unrelated]);
+  await button("Refresh").click();
+  await card("shared-chat").waitFor();
+  assert.equal(await page.locator("#machine").inputValue(), "lab");
+  assert.equal(await card("east-chat").count(), 0);
+  assert.equal(calls, 0);
+
   const panel = page.getByRole("region", { name: "Restart follow-up" });
   const dialog = page.getByRole("dialog");
   const restart = () => button("Restart").click();

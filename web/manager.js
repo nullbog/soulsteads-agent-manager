@@ -243,6 +243,13 @@
       ? products.filter(([kind]) => softwareCatalog.some((entry) => entry.kind === kind))
       : products);
   }
+  function selectServiceMachine(id) {
+    const field = $("machine");
+    // A scoped Services route must not widen when inventory omits its machine.
+    if (id && ![...field.options].some((option) => option.value === id))
+      field.add(new Option(`${id} · Unavailable`, id));
+    field.value = id;
+  }
   function saveRoute() {
     routeMemory.set(routeIndex, {
       inspectedAgent,
@@ -338,7 +345,11 @@
     }
     const remembered = routeMemory.get(routeIndex);
     storageSelection = remembered?.storage || null;
-    filters.forEach((id, i) => { $(id).value = remembered?.values[i] || ""; });
+    filters.forEach((id, i) => {
+      const value = remembered?.values[i] || "";
+      if (id === "machine" && tab === "Services") selectServiceMachine(value);
+      else $(id).value = value;
+    });
     inspectedAgent = remembered?.inspectedAgent || null;
     inspectedMachine = remembered?.inspectedMachine || null;
     pageNumber = remembered?.pageNumber || 1;
@@ -666,7 +677,7 @@
     const machineIds = new Set([
       ...fleet.map((m) => m.id), ...apps.map((a) => a.node), ...receipts.map((r) => r.node),
     ]);
-    select("machine", "All machines", machineOptions(machineIds), tab === "Software");
+    select("machine", "All machines", machineOptions(machineIds), ["Software", "Services"].includes(tab));
     const groups = new Set(fleet.map((m) => m.group).filter(Boolean));
     select("group", "All groups", sorted(groups).map((id) => [id, id]), tab === "Software");
     $("time").textContent = loading.has("fleet") ? "Updating inventory…" : formatReadTime();
@@ -1196,6 +1207,17 @@
       );
       b.disabled = busy;
       controls.append(b);
+    }
+    if (tab === "Services" && !r.actions.some((action) => ["start", "stop", "restart"].includes(action))) {
+      const state = serviceState(r);
+      const reason = state === "No unit"
+        ? "No user service registered."
+        : state === "Unavailable"
+          ? "The helper could not observe this user service. Check the unit and refresh."
+          : state === "Other"
+            ? "Systemd has not confirmed a running or stopped service. Refresh before acting."
+            : "Service control was not offered by this machine. Check the node policy.";
+      controls.append(el("small", reason));
     }
     if (!controls.childElementCount)
       controls.append(el("small", "Observation only"));
@@ -2165,6 +2187,12 @@
     }, "inspect"), btn("View containers", () => {
       navigate("Containers", () => containers.scopeMachine(id));
       focusContent();
+    }, "inspect"), btn("View services", () => {
+      navigate("Services", () => {
+        for (const filter of ["query", "group", "product", "serviceState"]) $(filter).value = "";
+        selectServiceMachine(id);
+      });
+      focusContent();
     }, "inspect")));
     if (m?.online) {
       out.append(text([`Reporting • ${m.transport.toUpperCase()}`, m.group, `${m.resources.length} observed resources`].filter(Boolean).join(" · ")));
@@ -2870,7 +2898,13 @@
         text(
           "Last check · Counts reflect matching units before state filtering. Refresh for current uptime. Running does not confirm application health.",
         ),
+        text("Use Restart on a running service to see which registered agents may be affected before confirming."),
       );
+      const serviceHelp = el("a", "Set up service controls");
+      serviceHelp.href = "https://github.com/soulsteads/soulsteads-agent-manager/blob/main/docs/operations.md#service-status-and-control";
+      serviceHelp.target = "_blank";
+      serviceHelp.rel = "noopener noreferrer";
+      out.append(serviceHelp);
       for (const m of machines.filter((m) => !m.online))
         out.append(
           box(
