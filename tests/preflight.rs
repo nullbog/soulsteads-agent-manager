@@ -187,3 +187,50 @@ fn check_fleet_rejects_the_console_origin_at_the_http_default_port() {
         }
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn inspect_messaging_artifact_rejects_bad_bytes_and_fifo_without_installing() {
+    let root = tempfile::tempdir().unwrap();
+    let asset_name = if cfg!(target_arch = "aarch64") {
+        "soulsteads-agent-messaging-v0.7.0-linux-aarch64.tar.gz"
+    } else {
+        "soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz"
+    };
+    let asset = root.path().join(asset_name);
+    fs::write(&asset, b"not the official archive").unwrap();
+    let reply = check_with("inspect-messaging-artifact", &asset, None);
+    assert!(!reply.status.success());
+    assert!(reply.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&reply.stderr).contains("archive size differs"));
+    assert_eq!(fs::read(&asset).unwrap(), b"not the official archive");
+    fs::remove_file(&asset).unwrap();
+    fifo(&asset);
+    let reply = check_with("inspect-messaging-artifact", &asset, None);
+    assert!(!reply.status.success());
+    assert!(reply.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&reply.stderr).contains("archive must be a regular file")
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn install_messaging_artifact_requires_exact_release_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let asset = root.path().join("not-an-archive");
+    let reply = Command::new(env!("CARGO_BIN_EXE_soulsteads-agent-manager"))
+        .arg("install-messaging-artifact")
+        .arg(asset)
+        .arg(root.path())
+        .args(["--confirm-release", "latest"])
+        .output()
+        .unwrap();
+    assert!(!reply.status.success());
+    assert!(reply.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&reply.stderr).contains("confirm v0.7.0"));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}

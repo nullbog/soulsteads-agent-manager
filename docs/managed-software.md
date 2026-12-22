@@ -20,6 +20,51 @@ For each remote machine, [bind a key in Vault](vault.md#approve-an-ssh-credentia
 
 Manage only the resources the helper reports and the actions that the host owner has granted. The pinned native Skillstore install and upgrade use the same restricted SSH connection. The host owner approves and stages the candidate artifact **on the target host**. The key does not grant arbitrary shell access, package downloads, or file transfers. These rules also apply to future install, upgrade and configuration adapters. Review uncertain receipts before retrying.
 
+## Messaging: local native package installation (preview)
+
+For host owners preparing a native Messaging installation, Manager can inspect
+the exact published v0.7.0 archive for the current Linux x86-64 or ARM64 host.
+Download the matching archive from the [official release](https://github.com/soulsteads/soulsteads-agent-messaging/releases/tag/v0.7.0)
+onto the target machine and run locally:
+
+```sh
+soulsteads-agent-manager inspect-messaging-artifact ./soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz
+```
+
+Use the ARM64 archive on ARM64. Manager verifies the exact file length and
+SHA-256 against pinned release metadata. The preview reports verification but
+does not unpack or execute anything. An archive can change after inspection;
+the installation command verifies a fresh bounded copy before extracting the
+single expected native executable.
+
+Choose an existing canonical absolute private directory owned by your normal
+user account (0700), and explicitly confirm the reviewed release. The command
+below assumes that you already created that parent and have reviewed the
+release.
+
+```sh
+soulsteads-agent-manager install-messaging-artifact ./soulsteads-agent-messaging-v0.7.0-linux-x86_64.tar.gz "$HOME/messaging-install" --confirm-release v0.7.0
+```
+
+Manager refuses root, unsupported hosts, glibc older than 2.39, and an existing
+versioned destination. It stages the binary and its receipt privately, syncs
+them, publishes them together without replacing any existing directory, then
+reads the installed binary back and verifies the digest. The installed
+executable is in `soulsteads-agent-messaging-v0.7.0/soulsteads-messaging`
+under the chosen parent; `install-receipt.json` records its digest and exact
+archive digest. If a response is lost after publication, inspect that receipt
+and installed binary before retrying. This command never runs the installed
+binary, touches your existing Messaging configuration, installs a user service,
+or obtains any credentials. Runtime health and service activation remain
+separate, unverified steps. This is not an upgrade path.
+
+This is a local native install milestone for [#33](https://github.com/soulsteads/soulsteads-agent-manager/issues/33),
+not the complete managed web UI installation. Explicit machine-policy install
+grants, preview/confirm/receipt through the browser, native Workspace setup,
+configuration and independent readiness checks, and separately authorized
+user-service activation remain follow-up work. No web or SSH installation is
+enabled by this command.
+
 ## Approach for managed upgrades
 
 Add a product-specific adapter only after its fresh install, upgrade and recovery can be demonstrated on a disposable host. Manager should remain optional: products retain their own installers, services, credentials, UI, and data.
